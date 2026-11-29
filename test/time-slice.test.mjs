@@ -495,6 +495,48 @@ describe('time slice', { skip }, () => {
     }
   });
 
+  // The newest are served in what is left of a deadline on the wall clock,
+  // and a turn can leave nothing of it: one service as long as the slice
+  // does, and so does a CPU quota, which stops the process in the middle of
+  // a turn for longer than a slice lasts. The newest arrival has one service
+  // a turn whatever the clock says (1.2.7), as the oldest has.
+  it('the newest has its turn when one service takes the whole slice', async () => {
+    const cost = { '/brief': 2, '/long': 70 };
+    const sid = engine.serve({
+      onRequest(reqId, _method, path) {
+        if (cost[path]) spin(cost[path]);
+        engine.respond(reqId, 200, null, path);
+      },
+      onAborted() {},
+    });
+    const port = engine.listen(sid, '127.0.0.1', 0);
+    const all = [];
+    try {
+      // Connected and quiet until they are needed.
+      const others = await Promise.all(Array.from({ length: 40 }, () => connect(port)));
+      const newest = await connect(port);
+      const burst = await Promise.all(Array.from({ length: 100 }, () => connect(port)));
+      all.push(...others, newest, ...burst);
+      for (const c of burst) c.socket.write(get('/brief'));
+      await waitFor(() => turns().waiting > 0, 'the loop is behind');
+      // 2.8 s of work in requests of 70 ms - each of them longer than a
+      // slice - and then one more socket.
+      for (const c of others) c.socket.write(get('/long'));
+      await delay(1);
+      const asked = performance.now();
+      newest.socket.write(get('/newest'));
+      await waitFor(() => newest.answers === 1, 'the newest is answered', 30000);
+      const waited = performance.now() - asked;
+      const othersDone = others.filter((c) => c.answers === 1).length;
+      // A turn serves the oldest and the newest: the newest is behind the
+      // few that were served while its request was on its way, not all 40.
+      assert.ok(othersDone < 15, `the newest was answered after ${waited.toFixed(0)} ms, with ${othersDone} of the 40 before it answered`);
+    } finally {
+      engine.close(sid);
+      for (const c of all) c.socket.destroy();
+    }
+  });
+
   it('a connection closed while it waits is forgotten, and the rest are served', async () => {
     const sid = engine.serve({
       onRequest(reqId) {

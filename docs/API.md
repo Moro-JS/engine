@@ -925,14 +925,20 @@ there, and until everything has been caught up with:
 - sockets wait their turn on two queues. One for sockets that were not
   served in the turn before - a connection just accepted, or one that has
   been quiet: they go first, within half of each slice, taken from both
-  ends of their queue - the oldest for the first half of that time, and one
-  of them whatever the clock says, then the newest. One for the sockets
-  that were served in the turn before and are ready again: oldest first,
-  for the rest of the slice. So the busy connections take turns among
-  themselves, and what a newcomer waits for is the first service of the
-  newcomers around it, not the work the busy ones have brought. Nobody
-  waits for ever behind connections that came later: when every service
-  takes a slice by itself, the order is the order of arrival;
+  ends of their queue - the oldest for the first half of that time, then
+  the newest, and one from each end whatever the clock says (the newest
+  since 1.2.7). One for the sockets that were served in the turn before
+  and are ready again: oldest first, for the rest of the slice. So the
+  busy connections take turns among themselves, and what a newcomer waits
+  for is the first service of the newcomers around it, not the work the
+  busy ones have brought. Nobody waits for ever behind connections that
+  came later: when every service takes a slice by itself, a turn serves
+  the oldest and the newest, and the oldest end moves every turn. The
+  same holds for a process on a CPU quota (a container's CPU limit), which
+  is stopped for the rest of a period in the middle of a turn and finds
+  the slice over when it runs again: before 1.2.7 the newest then had no
+  service at all, and a client that had just connected - a health check -
+  waited for the whole queue ahead of it;
 - a service reads less than a whole 64 KiB buffer once more than 256 sockets
   wait - proportionally less, down to 1 KiB - so that a round over all of
   them takes about as long whatever their number; the bytes not read stay in

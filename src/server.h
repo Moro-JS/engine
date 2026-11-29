@@ -7860,7 +7860,18 @@ class Server {
     // Each queue is given one socket a turn whatever the clock says - its
     // oldest - so the head of both always moves, and a socket that waits is
     // served after at most as many turns as there were sockets ahead of it
-    // when it was queued. The new end is the one that goes without when
+    // when it was queued. The arrivals are given their newest as well
+    // (1.2.7): the time the newest are served in is what is left of a
+    // deadline on the wall clock, and there are turns in which nothing is.
+    // One service can be as long as the slice; and a process held to a CPU
+    // quota is stopped when it has used its part of a period and started
+    // again at the next, tens of milliseconds later, with every deadline of
+    // the turn behind it. A server at 15% of a CPU with sixteen thousand
+    // connections on each of two threads served one arrival a turn from the
+    // old end and none from the new one, and a client that connected then
+    // waited for the queue ahead of it: half of the requests asking whether
+    // it was alive went unanswered for two seconds. With the newest served
+    // too, one in twelve did. The new end is the one that goes without when
     // services are long: sockets that each bring a slice's worth of work are
     // then served in the order they came, as a loop without a slice serves
     // them. The busy sockets take turns among themselves (a socket that has
@@ -8057,13 +8068,14 @@ class Server {
     }
     // The arrivals have half the slice when the backlog waits too, and all
     // of it otherwise; their oldest go first, for half of that, and the
-    // newest have what is then left of it. The backlog has the rest.
+    // newest have what is then left of it - one of them at the least, as
+    // the oldest has. The backlog has the rest.
     void serveQueues() {
       if (sliceTurn != iteration) beginSlice();
       if (arrivals.live != 0) {
         const bool shared = backlog.live != 0;
         serveWaiting(arrivals, shared ? sliceQuarter : sliceHalf, /*newest=*/false, /*one=*/true);
-        if (arrivals.live != 0) serveWaiting(arrivals, shared ? sliceHalf : sliceEnd, /*newest=*/true, /*one=*/false);
+        if (arrivals.live != 0) serveWaiting(arrivals, shared ? sliceHalf : sliceEnd, /*newest=*/true, /*one=*/true);
         arrivals.tidy();
       }
       if (backlog.live != 0) {
