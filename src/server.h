@@ -407,6 +407,10 @@ struct Connection {
   // A write of this connection's has completed since its thread last looked
   // at who is taking their responses (Server::onPress).
   bool outMoved = false;
+  // What the connection had waiting in the kernel when it was accepted, in
+  // KiB, less what has been read of it since (Server, "What a connection
+  // brings"). 0 for one that was not asked, or brought 16 KiB or less.
+  uint8_t freshKiB = 0;
   // The kernel's count of this connection's output not yet acknowledged by
   // the peer, as the sweep numbered unsentSweep found it (Server::onSweep,
   // tKernelUnsent): looked at for a connection the stall rule is about to
@@ -3811,8 +3815,15 @@ class Server {
       ::close(fd);
       return;
     }
+    uint8_t brings = 0;
+    if (mem_->conns >= mem_->roomy && freshRefuse(fd, &brings)) [[unlikely]] {
+      ::close(fd);
+      return;
+    }
     Connection* c = new Connection();
     c->server = this;
+    c->freshKiB = brings;
+    mem_->fresh += size_t{brings} * 1024;
     c->handle.data = c;
     uv_tcp_init(loop_, &c->handle);
     liveHandles_++;  // balanced by onCloseFree's decrement
@@ -4328,6 +4339,16 @@ class Server {
     }
   }
 
+  // Some of what a connection brought has been read (or the connection has
+  // gone: SIZE_MAX). See "What a connection brings".
+  MORO_NOINLINE void freshTaken(Connection* c, size_t n) {
+    size_t k = n >= size_t{255} * 1024 ? 255 : (n + 1023) / 1024;
+    if (k > c->freshKiB) k = c->freshKiB;
+    c->freshKiB = static_cast<uint8_t>(c->freshKiB - k);
+    const size_t bytes = k * 1024;
+    mem_->fresh -= bytes < mem_->fresh ? bytes : mem_->fresh;
+  }
+
   // ---- Socket budget ------------------------------------------------------
   //
   // What the buffer budget counts is what the engine has read. What it has
@@ -4433,6 +4454,44 @@ class Server {
     }
     const uint8_t room = now == 0 ? kRcvExpOpen + 1 : now;
     if (c->rcvExp + 2 <= room) setRcv(c, room - 1);
+  }
+  // ---- What a connection brings ----
+  //
+  // A buffer set at accept bounds what arrives afterwards. What arrived
+  // before is already there: a connection is established by the kernel, and
+  // its peer can fill its receive buffer - the listener's, 128 KiB - while
+  // it waits to be accepted. None of that is charged to the process until
+  // accept() returns the socket, and then all of it is, at once. Accepting
+  // is the cheapest thing a server does, so a loop with no time to read
+  // still accepts a thousand connections a turn: 32,768 of them that had
+  // each sent a 200 KB request were 3.5 GiB of socket memory within two
+  // seconds on a server held to half a core, with 21,477 accepted, nothing
+  // of theirs read yet, and the engine and the runtime at 0.4 GiB.
+  //
+  // So on a thread that is crowded (or, on epoll, behind), the engine asks an
+  // accepted socket what it has waiting (FIONREAD) and counts it against the
+  // thread until it has been read (BufferBudget::fresh, Connection::freshKiB).
+  // A connection that brings more than kHeldFree when that count has reached
+  // a quarter of the thread's socket budget is closed there and then - with
+  // its bytes unread, which is a reset, and the one way the kernel gives the
+  // memory back at once. One that brings kHeldFree or less is never refused
+  // here, like a request of that size anywhere else: a health check gets in
+  // through any flood. A thread that is neither crowded nor behind asks
+  // nothing: no system call is added to an ordinary accept.
+  static constexpr size_t kFreshPart = 4;
+  MORO_NOINLINE bool freshRefuse(int fd, uint8_t* kib) {
+    BufferBudget& m = *mem_;
+    if (m.sockets == SIZE_MAX) return false;
+    int n = 0;
+    if (::ioctl(fd, FIONREAD, &n) != 0 || n <= static_cast<int>(kHeldFree)) return false;
+    const size_t bytes = static_cast<size_t>(n);
+    if (m.fresh + bytes > m.sockets / kFreshPart) {
+      m.refused++;
+      return true;
+    }
+    const size_t k = (bytes + 1023) / 1024;
+    *kib = k > 255 ? 255 : static_cast<uint8_t>(k);
+    return false;
   }
   // A connection accepted on a thread with more of them than fit.
   MORO_NOINLINE void crowded(Connection* c) {
@@ -4885,6 +4944,7 @@ class Server {
   // provided buffer). The buffer is consumed before this returns - the
   // parser/pending/TLS/WS layers copy what they keep (see onAlloc).
   void onTransportData(Connection* c, char* base, size_t nread) {
+    if (c->freshKiB != 0) [[unlikely]] freshTaken(c, nread);
     if (c->inputClosed) {
 #if defined(__linux__)
       if (kind_ == TransportKind::Epoll) epollDiscard(c, nread);
@@ -5704,6 +5764,7 @@ class Server {
     conns_.erase(c);
     mem_->conns--;
     if (!pressSeen_.empty()) pressSeen_.erase(c);
+    if (c->freshKiB != 0) freshTaken(c, SIZE_MAX);
     if (c->resting) {
       c->resting = false;
       resting_--;
@@ -6893,7 +6954,9 @@ class Server {
         // Connection-flood defense: accept then close, as the uv arm does.
         ::close(fd);
       } else {
-        uringAcceptFd(fd);
+        uint8_t brings = 0;
+        if (mem_->conns >= mem_->roomy && freshRefuse(fd, &brings)) [[unlikely]] ::close(fd);
+        else uringAcceptFd(fd, brings);
       }
     } else if (res == -EMFILE || res == -ENFILE) {
       // Out of descriptors: libuv's emfile trick - momentarily free the
@@ -6926,9 +6989,11 @@ class Server {
     uringListenerDoneCheck();
   }
 
-  void uringAcceptFd(int fd) {
+  void uringAcceptFd(int fd, uint8_t brings) {
     Connection* c = new Connection();
     c->server = this;
+    c->freshKiB = brings;
+    mem_->fresh += size_t{brings} * 1024;
     c->ring.fd = fd;
     c->ring.state = 1;
     // TCP_NODELAY: inherited from the listener (see uringListen).
@@ -8190,13 +8255,20 @@ class Server {
         ::close(fd);
         continue;
       }
-      epollAcceptFd(fd);
+      uint8_t brings = 0;
+      if ((mem_->conns >= mem_->roomy || epoll_->behind) && freshRefuse(fd, &brings)) [[unlikely]] {
+        ::close(fd);  // with what it sent unread: a reset, and the kernel frees it at once
+        continue;
+      }
+      epollAcceptFd(fd, brings);
     }
   }
 
-  void epollAcceptFd(int fd) {
+  void epollAcceptFd(int fd, uint8_t brings) {
     Connection* c = new Connection();
     c->server = this;
+    c->freshKiB = brings;
+    mem_->fresh += size_t{brings} * 1024;
     c->ep.fd = fd;
     c->ep.state = 1;
     c->ep.reads = 0;
@@ -8299,6 +8371,7 @@ class Server {
     if (taken < epollRead_) return;
     for (int i = 1; i < kDiscardReads; i++) {
       const ssize_t n = ::recv(c->ep.fd, readBuf_.get(), readBufSize_, MSG_TRUNC);
+      if (n > 0 && c->freshKiB != 0) freshTaken(c, static_cast<size_t>(n));
       if (n <= 0 || static_cast<size_t>(n) < readBufSize_) break;
     }
   }

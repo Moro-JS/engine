@@ -210,7 +210,11 @@ export interface EngineProbeResult {
    *  thread's share for what the kernel queues for them to read, Infinity
    *  when there is none. `receiveBuffer`: the size each connection's kernel
    *  receive buffer is held to now, 0 while the system's own fits (always 0
-   *  off Linux). `resized`: times a connection's buffer was set. */
+   *  off Linux). `resized`: times a connection's buffer was set.
+   *  1.2.6 adds `fresh`: bytes that connections accepted on a crowded thread
+   *  had waiting when they were accepted and that have not been read yet;
+   *  and `refused`: connections closed at accept because they brought more
+   *  than 16 KiB when `fresh` had reached a quarter of `sockets`. */
   bufferBudget?: {
     held: number;
     limit: number;
@@ -220,6 +224,8 @@ export interface EngineProbeResult {
     sockets?: number;
     receiveBuffer?: number;
     resized?: number;
+    fresh?: number;
+    refused?: number;
   };
   /** 1.2.4: the calling thread's event loop under load (epoll transport;
    *  zeros elsewhere). `cut`: loop turns that used up their time slice with

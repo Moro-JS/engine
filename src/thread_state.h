@@ -49,6 +49,8 @@ struct BufferBudget {
   uint32_t roomy = UINT32_MAX;   // the connections that fit in it with the system's receive buffer each
   uint32_t conns = 0;            // open connections of the thread's servers
   uint64_t resized = 0;          // times a connection's receive buffer was set for it
+  size_t fresh = 0;              // what accepted connections brought with them and have not had read yet
+  uint64_t refused = 0;          // connections closed at accept for what they brought
 };
 
 struct ThreadState {

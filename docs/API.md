@@ -876,6 +876,17 @@ not paced this way. A reverse proxy on the same host is a loopback peer, but
 its connections are few, and buffers go below 64 KiB only past four
 connections per MiB of the process's memory. (Measured on Linux 6.12.)
 
+**What a connection brings** (1.2.6). A buffer set at accept bounds what
+arrives afterwards; what arrived while the connection waited in the listen
+queue - up to the listener's 128 KiB - is charged to the process the moment
+`accept()` returns it. A server short of CPU accepts far faster than it
+reads, so on a thread that is crowded (or, on epoll, behind) the engine asks
+each accepted socket what it has waiting and counts it until it has been
+read (`probe().bufferBudget.fresh`). A connection that brings more than
+16 KiB when that count has reached a quarter of the thread's socket budget
+is closed at accept with a reset (`refused`); one that brings 16 KiB or less
+is never refused, so small requests and health checks get in.
+
 `memoryBudget` is the one setting: a number moves both budgets (the socket
 budget is twice it), `Infinity` turns both off. `probe().bufferBudget`
 reports `connections` (the thread's), `sockets` (its share, `Infinity`

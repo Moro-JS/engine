@@ -112,9 +112,11 @@ describe('buffer budget: what the probe reports', { skip }, () => {
       assert.deepEqual(Object.keys(budget()).sort(), [
         'connections',
         'evicted',
+        'fresh',
         'held',
         'limit',
         'receiveBuffer',
+        'refused',
         'resized',
         'shed',
         'sockets',

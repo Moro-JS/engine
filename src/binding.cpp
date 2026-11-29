@@ -2487,6 +2487,8 @@ static void Probe(const FunctionCallbackInfo<Value>& args) {
                                                  : static_cast<double>(mem.sockets));
     setBudget("receiveBuffer", static_cast<double>(Server::receiveBufferNow(mem)));
     setBudget("resized", static_cast<double>(mem.resized));
+    setBudget("fresh", static_cast<double>(mem.fresh));
+    setBudget("refused", static_cast<double>(mem.refused));
     set("bufferBudget", budget);
     // The calling thread's loop: turns that ran out of their time slice with
     // sockets still to serve, and the sockets waiting for a later turn now.
