@@ -13,6 +13,9 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert';
 import net from 'node:net';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import engine from '../packages/engine/index.mjs';
 
@@ -213,80 +216,123 @@ describe('socket budget', { skip }, () => {
   // the socket budget, is closed at accept; one that brings a small request
   // gets in whatever the others brought.
   //
-  // The burst comes from another process: this one's loop is the server's,
-  // and it is kept busy so that the connections wait in the listen queue
-  // with what they sent.
-  it('a crowded thread refuses connections that arrive with more than it has room for', { timeout: 60000 }, async () => {
+  // The burst (thirty requests with a body of 100 KiB, and one small one)
+  // comes from another process: this one's loop is the server's, and it is
+  // held in a request handler for as long as the other process takes to
+  // connect and send, so that every connection of the burst waits in the
+  // listen queue with what it sent. The two processes tell each other where
+  // they are with two files and not with the clock, so a slow start of the
+  // other process (a sanitizer build, a loaded machine) changes nothing.
+  async function burstWhileBusy(options, idleCount) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'moro-burst-'));
+    const go = path.join(dir, 'go');
+    const sent = path.join(dir, 'sent');
     const sid = engine.serve(
       {
-        onRequest(reqId, _method, path) {
-          if (path === '/busy') {
-            const end = performance.now() + 1500;
-            while (performance.now() < end);
+        onRequest(reqId, _method, target) {
+          if (target === '/busy') {
+            fs.writeFileSync(go, '');  // the other process connects now
+            const end = performance.now() + 30000;
+            while (!fs.existsSync(sent) && performance.now() < end);  // and nothing is accepted until it has sent
           }
           const raw = engine.getBody(reqId);
           engine.respond(reqId, 200, null, String(raw ? raw.byteLength : 0));
         },
         onAborted() {},
       },
-      { idleTimeoutMs: 0, requestTimeoutMs: 0, responseTimeoutMs: 500, maxBodySize: 4 * MiB, memoryBudget: MiB }
+      { idleTimeoutMs: 0, requestTimeoutMs: 0, responseTimeoutMs: 500, maxBodySize: 4 * MiB, ...options }
     );
     const port = engine.listen(sid, '127.0.0.1', 0);
     const burst = `
       const net = require('node:net');
+      const fs = require('node:fs');
       const body = Buffer.alloc(${100 * KiB}, 0x61);
       const out = { answered: 0, closedUnanswered: 0, small: false };
+      const report = () => { console.log(JSON.stringify(out)); process.exit(0); };
       let left = 31;
-      const done = () => { if (--left === 0) { console.log(JSON.stringify(out)); process.exit(0); } };
+      let begun = 0;
+      // Every connection is established (by the kernel: nothing accepts yet) and has written what it
+      // sends, or has failed: the server may go on.
+      const began = () => { if (++begun === 31) setTimeout(() => fs.writeFileSync(${JSON.stringify(sent)}, ''), 200); };
       const one = (head, payload, isSmall) => {
-        const s = net.connect(${port}, '127.0.0.1', () => { s.write(head); if (payload) s.write(payload); });
-        let got = ''; let settled = false;
-        const settle = (ok) => { if (settled) return; settled = true; if (isSmall) out.small = ok; else if (ok) out.answered++; else out.closedUnanswered++; s.destroy(); done(); };
+        let connected = false;
+        let settled = false;
+        let got = '';
+        const s = net.connect(${port}, '127.0.0.1', () => { connected = true; s.write(head); if (payload) s.write(payload); began(); });
+        const settle = (ok) => {
+          if (!connected) { connected = true; began(); }
+          if (settled) return;
+          settled = true;
+          if (isSmall) out.small = ok; else if (ok) out.answered++; else out.closedUnanswered++;
+          s.destroy();
+          if (--left === 0) report();
+        };
         s.on('data', (d) => { got += d; if (got.includes('\\r\\n\\r\\n')) settle(got.startsWith('HTTP/1.1 200')); });
         s.on('error', () => settle(false));
         s.on('close', () => settle(false));
       };
-      // Not before the server's loop is busy (the parent waits 300 ms, then keeps it so for 1.5 s).
-      setTimeout(() => {
+      const waiting = setInterval(() => {
+        if (!fs.existsSync(${JSON.stringify(go)})) return;
+        clearInterval(waiting);
         for (let i = 0; i < 30; i++) one('POST /sum HTTP/1.1\\r\\nHost: t\\r\\nContent-Length: ' + body.length + '\\r\\n\\r\\n', body, false);
         one('GET /small HTTP/1.1\\r\\nHost: t\\r\\n\\r\\n', null, true);
-      }, 800);
-      setTimeout(() => { console.log(JSON.stringify(out)); process.exit(0); }, 20000);
+      }, 5);
+      setTimeout(report, 50000);
     `;
     try {
       const before = budget();
-      assert.equal(before.sockets, 2 * MiB);  // a quarter of it, 512 KiB, is what fresh connections may bring
-      const idle = await open(port, 40);       // crowded: more than fit with the system's buffer each
-      await waitFor(() => budget().connections === 40, 'the idle connections are counted');
-      const { spawn } = await import('node:child_process');
+      const idle = await open(port, idleCount);
+      await waitFor(() => budget().connections === idleCount, 'the idle connections are counted');
       const child = spawn(process.execPath, ['-e', burst], { stdio: ['ignore', 'pipe', 'inherit'] });
       let printed = '';
       child.stdout.on('data', (d) => (printed += d));
       const exited = new Promise((r) => child.once('exit', r));
-      // The other process connects 800 ms after it starts; this loop is busy from 300 ms to 1.8 s.
-      await delay(300);
       const trigger = await connect(port);
       trigger.socket.write(`GET /busy HTTP/1.1${CRLF}Host: t${CRLF}${CRLF}`);
       await exited;
       const out = JSON.parse(printed.trim().split('\n').pop());
       const refused = budget().refused - before.refused;
-      assert.ok(refused > 0, `some were closed at accept: ${refused} (${printed.trim()})`);
-      assert.equal(out.closedUnanswered, refused, 'the refused ones saw a close and no response');
-      // Each brings what the kernel took of its 100 KiB while it waited, 64 KiB
-      // or more, and a quarter of the budget is 512 KiB: seven or eight get in
-      // where a turn accepts them all before it reads any (epoll, io_uring),
-      // a few more where connections are accepted one a turn and read in
-      // between (libuv).
-      assert.ok(out.answered > 0, `the ones there was room for were served: ${out.answered}`);
-      assert.ok(refused >= 10, `most were refused: ${refused}`);
-      assert.equal(out.answered + out.closedUnanswered, 30);
-      assert.equal(out.small, true, 'the small request got in and was answered');
       await waitFor(() => budget().fresh === 0, 'what was brought has been read');
       for (const c of [...idle, trigger]) c.socket.destroy();
       await waitFor(() => budget().connections === 0, 'the connections are gone');
+      return { out, refused, sockets: before.sockets };
     } finally {
       engine.close(sid);
+      fs.rmSync(dir, { recursive: true, force: true });
     }
+  }
+
+  it('a crowded thread refuses connections that arrive with more than it has room for', { timeout: 90000 }, async () => {
+    // Forty idle connections make the thread crowded: more than fit with the system's buffer each.
+    const { out, refused, sockets } = await burstWhileBusy({ memoryBudget: MiB }, 40);
+    assert.equal(sockets, 2 * MiB);  // a quarter of it, 512 KiB, is what fresh connections may bring
+    const seen = `${JSON.stringify(out)}, refused ${refused}`;
+    assert.equal(out.answered + out.closedUnanswered, 30, seen);
+    assert.equal(out.closedUnanswered, refused, `the refused ones, and only they, saw a close and no response: ${seen}`);
+    // The first of them finds nothing brought yet and gets in on any transport.
+    assert.ok(out.answered > 0, `the ones there was room for were served: ${seen}`);
+    assert.equal(out.small, true, 'the small request got in and was answered');
+    // How many more get in is the transport's business. epoll and io_uring
+    // accept everything that waits before they read any of it: each
+    // connection brings what the kernel took of its 100 KiB while it waited
+    // (64 KiB or more), so five to eight fit in 512 KiB and the rest are
+    // refused. libuv accepts one connection a loop turn and reads the ones it
+    // has in between, so what is unread at an accept depends on how much a
+    // read took of what the one before brought: from one refusal to
+    // twenty-two of the thirty, by the kernel's buffer size. The next test
+    // is the one that pins a refusal on every transport.
+    if (engine.probe().transport !== 'uv') assert.ok(refused >= 10, `most were refused: ${seen}`);
+  });
+
+  it('a connection that brings more than the whole allowance is refused on every transport', { timeout: 90000 }, async () => {
+    // A socket budget of 64 KiB: a quarter of it is 16 KiB, which is what a
+    // connection may bring whatever else has been brought. So every one of
+    // the thirty is refused by what it brings itself, however the transport
+    // takes them, and the small one is not.
+    const { out, refused, sockets } = await burstWhileBusy({ memoryBudget: 32 * KiB }, 0);
+    assert.equal(sockets, 64 * KiB);
+    assert.equal(refused, 30, `${JSON.stringify(out)}, refused ${refused}`);
+    assert.deepEqual(out, { answered: 0, closedUnanswered: 30, small: true });
   });
 
   it('memoryBudget: Infinity is no socket budget either', async () => {
