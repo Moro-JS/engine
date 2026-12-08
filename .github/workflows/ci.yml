@@ -192,12 +192,14 @@ jobs:
             sh -c "apt-get update -qq >/dev/null && apt-get install -y -qq g++ cmake git >/dev/null && CXX=g++ node tools/build.mjs"
       - name: io_uring blocked by seccomp -> epoll, with the reason
         run: |
-          docker run --rm --security-opt seccomp=test/ci/seccomp-block-io_uring.json \
+          docker run --rm --security-opt seccomp=test/ci/seccomp-block-io_uring.json -e MORO_BORINGSSL_PIN \
             -v "$PWD:/repo" -w /repo -e MORO_ENGINE_TRANSPORT=uring -e MORO_ENGINE_REQUIRE_TRANSPORT=epoll node:24-bookworm \
             sh -c "node -e \"const p=require('./packages/engine').probe(); console.log(p.transport, '-', p.transportReason); if (p.transport!=='epoll' || !/EPERM|ENOSYS/.test(p.transportReason)) process.exit(1)\" && npm run test:smoke && node --test test/conformance.test.mjs test/probe-transport.test.mjs"
+      # MORO_BORINGSSL_PIN goes into the test containers too: the suites compare
+      # the binary's BoringSSL with tools/boringssl.json unless a roll overrides it.
       - name: seccomp lifted -> io_uring inside the container
         run: |
-          docker run --rm --security-opt seccomp=unconfined \
+          docker run --rm --security-opt seccomp=unconfined -e MORO_BORINGSSL_PIN \
             -v "$PWD:/repo" -w /repo -e MORO_ENGINE_TRANSPORT=uring -e MORO_ENGINE_REQUIRE_TRANSPORT=uring node:24-bookworm \
             sh -c "uname -r && npm run test:smoke && npm run test:suites"
 
@@ -221,7 +223,7 @@ jobs:
           path: build/
       - name: Smoke + suites on io_uring (Alpine)
         run: |
-          docker run --rm --security-opt seccomp=unconfined -v "$PWD:/repo" -w /repo \
+          docker run --rm --security-opt seccomp=unconfined -e MORO_BORINGSSL_PIN -v "$PWD:/repo" -w /repo \
             -e MORO_ENGINE_TRANSPORT=uring -e MORO_ENGINE_REQUIRE_TRANSPORT=uring node:24-alpine \
             sh -c "uname -r && npm run test:smoke && npm run test:suites && npm run test:soak"
 
