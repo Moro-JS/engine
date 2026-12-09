@@ -37,7 +37,8 @@ knowledge), the engine's own implementation.
   planned for M3 (below), but linked from a pinned upstream snapshot rather
   than vendored, and with the binary on node's OpenSSL kept beside it
   (`docs/TLS.md`). A scheduled workflow follows upstream's snapshots and
-  releases each one.
+  runs the whole CI gate against each one; a verified snapshot ships with the
+  next release.
 - **SNI multi-identity** — one key/cert per server today; per-SNI dispatch is future.
 - **Formal independent security audit** — recommended, as with any TLS-terminating
   software, before the highest-assurance untrusted-facing deployments.

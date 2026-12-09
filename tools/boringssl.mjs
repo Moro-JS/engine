@@ -14,9 +14,10 @@
 //   check                  compares the pin with upstream's newest tag. The
 //                          release script runs it and refuses to cut a release
 //                          on a stale pin; CI runs it on a schedule.
-//   roll                   moves the pin to upstream's newest tag (the scheduled
-//                          workflow does this, then builds and tests everything
-//                          before releasing).
+//   roll                   moves the pin to upstream's newest tag. The scheduled
+//                          workflow (boringssl-roll.yml) builds and tests
+//                          everything against that tag first and says when it
+//                          is ready; a person rolls it, with this.
 //
 //   node tools/boringssl.mjs pin                 # print the pin
 //   node tools/boringssl.mjs latest              # upstream's newest version tag
@@ -25,9 +26,6 @@
 //                                                # rewrite tools/boringssl.json;
 //                                                # --note also writes the release
 //                                                # note for the next patch version
-//   node tools/boringssl.mjs releasable [--verified=<sha>]
-//                                                # may the scheduled roll release
-//                                                # from this checkout? (exit 4: no)
 //   node tools/boringssl.mjs build [--arch=A]    # fetch + build the static libraries
 //
 // Upstream tags are dated snapshots, `0.YYYYMMDD.N`, cut every two to three
@@ -65,7 +63,7 @@ function tagOrder(a, b) {
 
 /**
  * The pin in effect. MORO_BORINGSSL_PIN=<tag>@<commit> overrides the file for
- * one build: the scheduled workflow uses it to build and test a candidate on
+ * one build: the roll workflow uses it to build and test a candidate on
  * every platform BEFORE the pin file is committed.
  */
 export function readPin() {
@@ -426,7 +424,7 @@ export function writeRollNote(from, to) {
   }
   const note = `# @morojs/engine ${version}
 
-Scheduled update of the bundled TLS library: BoringSSL ${from.tag} -> ${to.tag}
+Update of the bundled TLS library: BoringSSL ${from.tag} -> ${to.tag}
 (upstream snapshots of ${tagDate(from.tag)} and ${to.date}).
 
 No engine code changed. The binaries that carry BoringSSL
@@ -447,50 +445,11 @@ weeks, whether or not anyone announced it. Updating is \`npm update @morojs/engi
   writeFileSync(join(root, 'changelog', `v${version}.md`), note);
   const indexPath = join(root, 'CHANGELOG.md');
   const index = readFileSync(indexPath, 'utf8');
-  const line = `- [${version}](changelog/v${version}.md) — bundled BoringSSL updated to ${to.tag} (scheduled; no engine changes).\n`;
+  const line = `- [${version}](changelog/v${version}.md) — bundled BoringSSL updated to ${to.tag} (no engine changes).\n`;
   const at = index.indexOf('- [');
   if (at === -1) throw new Error('CHANGELOG.md: no release list to add to');
   writeFileSync(indexPath, index.slice(0, at) + line + index.slice(at));
   return version;
-}
-
-// ---- may the scheduled roll release? ----------------------------------------
-
-/**
- * The scheduled roll publishes by itself, as "the last release on a newer
- * BoringSSL, no engine code changed". That sentence has to be true of the
- * checkout it releases from:
- *   - the tree is a released X.Y.Z, not a prerelease;
- *   - HEAD is the commit the gate ran on (`verified`), so nothing pushed while
- *     the gate was running rides along untested;
- *   - HEAD is the commit origin's tag v<version> names, so nothing committed
- *     since the last release - work for the next one - is published with it.
- * Anything else is left for a person: the roll stops, the workflow reports it,
- * and tools/release.mjs still refuses the next release on a stale pin.
- */
-export function rollReleasable({ verified = null } = {}) {
-  const version = JSON.parse(readFileSync(join(root, 'packages', 'engine', 'package.json'), 'utf8')).version;
-  if (!/^\d+\.\d+\.\d+$/.test(version)) {
-    return { ok: false, reason: `the tree is at ${version}, a prerelease: the roll releases patch versions of a released X.Y.Z only` };
-  }
-  const head = git(['rev-parse', 'HEAD'], { cwd: root });
-  if (verified && head !== verified) {
-    return { ok: false, reason: `the branch moved while the gate was running: it verified ${verified}, the checkout is ${head}` };
-  }
-  // Asked of origin, not of the local tags: a CI checkout has none.
-  const ref = `refs/tags/v${version}`;
-  const out = git(['ls-remote', 'origin', ref, `${ref}^{}`], { cwd: root, timeout: 60_000 });
-  let tagged = null;
-  for (const line of out.split('\n')) {
-    const [sha, name] = line.split('\t');
-    // An annotated tag lists twice; the `^{}` line is the commit.
-    if (name === `${ref}^{}` || (name === ref && !tagged)) tagged = sha;
-  }
-  if (!tagged) return { ok: false, reason: `origin has no tag v${version}: ${version} was never released from this repository` };
-  if (tagged !== head) {
-    return { ok: false, reason: `the branch (${head}) is not the commit v${version} was released from (${tagged}): it carries commits that are not released yet` };
-  }
-  return { ok: true, version, head };
 }
 
 // ---- CLI -------------------------------------------------------------------
@@ -550,21 +509,12 @@ function main(argv) {
       writeFileSync(pinPath, JSON.stringify({ repository: pin.repository, tag: target.tag, commit: target.commit }, null, 2) + '\n');
     }
     console.log(`boringssl: ${pin.tag} -> ${target.tag} (${target.commit})${flag(argv, 'dry-run') ? '  (dry run)' : ''}`);
-  } else if (cmd === 'releasable') {
-    const verified = flag(argv, 'verified');
-    const r = rollReleasable({ verified: typeof verified === 'string' ? verified : null });
-    if (!r.ok) {
-      console.error(`boringssl: not releasing - ${r.reason}`);
-      // 4: distinct from 1 (the check itself failed) and 3 (stale).
-      process.exit(4);
-    }
-    console.log(`boringssl: ${r.head.slice(0, 12)} is v${r.version} as released and as verified - a roll can release from it`);
   } else if (cmd === 'build') {
     const arch = flag(argv, 'arch', os.arch() === 'arm64' ? 'arm64' : 'x64');
     const r = ensureBoringSsl({ arch, cxx: process.env.CXX || null });
     console.log(JSON.stringify(r, null, 2));
   } else {
-    console.error('usage: node tools/boringssl.mjs <pin|latest|check|roll|releasable|build> [options]');
+    console.error('usage: node tools/boringssl.mjs <pin|latest|check|roll|build> [options]');
     process.exit(2);
   }
 }

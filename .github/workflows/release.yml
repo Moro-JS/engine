@@ -21,10 +21,8 @@ name: release
 # the tagged commit's `ci-success`. Rebuilding + re-smoking here is simpler and
 # self-contained, at the cost of a second build.
 #
-# The second way in is workflow_dispatch ON A TAG: boringssl-roll.yml cuts a
-# patch release by itself when BoringSSL moves (tag + GitHub Release, both
-# created with the workflow token, which by design does not fire `release`
-# events), then dispatches this workflow on that tag. Same jobs, same gates.
+# The second way in is workflow_dispatch ON A TAG, for a tag whose GitHub
+# Release fired no `release` event. Same jobs, same gates.
 on:
   release:
     types: [published]
@@ -544,9 +542,7 @@ jobs:
     # names, so `ref-check` above protects nothing against a dispatch from a
     # branch whose copy has dropped it; npm sees the same file name either
     # way. The environment's tag rule (and a ruleset on who may create v*
-    # tags) is what keeps the publish credential to release tags. Required
-    # reviewers there would add a human step to the scheduled BoringSSL
-    # release as well.
+    # tags) is what keeps the publish credential to release tags.
     environment: npm-publish
     permissions:
       contents: write # attach SHA256SUMS to the GitHub Release

@@ -119,18 +119,19 @@ A bundled library is fixed only by a release from this repository, so:
   (`tools/boringssl.json`); a fetch that does not resolve to that commit is
   not built. BoringSSL's source is not in this repository.
 - A scheduled workflow looks for a newer upstream snapshot every week. When
-  there is one, the entire CI gate runs against it on every platform, and on
-  green a patch release is published to npm with no human step. On red it
-  opens an issue and publishes nothing. It also publishes nothing while the
-  main branch holds anything but the last release (work for the next one, a
-  release candidate): the new snapshot then ships with that next release.
+  there is one, the entire CI gate runs against it on every platform, and an
+  issue reports the result: green, the snapshot is ready to release; red, what
+  failed. The workflow publishes nothing. A maintainer ships a verified
+  snapshot with the next release, or - when a fix cannot wait - in a patch
+  release of its own, through the same release process as every other
+  release.
 - The release script refuses to cut any release while the pinned snapshot is
   more than 21 days old and upstream has a newer one.
 - A server terminating TLS on a snapshot more than 180 days old says so in a
   process warning (`MORO_ENGINE_TLS_STALE`).
 
-BoringSSL publishes dated snapshots, not advisories. A scheduled release here
-is therefore not a claim that the previous snapshot was vulnerable; staying on
+BoringSSL publishes dated snapshots, not advisories. A release here that only
+moves the snapshot is therefore not a claim that the previous one was vulnerable; staying on
 an old one is a decision to go without whatever upstream fixed since. **Keep
 `@morojs/engine` updated** the way you keep Node.js updated.
 

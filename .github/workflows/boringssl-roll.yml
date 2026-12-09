@@ -4,37 +4,29 @@ name: boringssl-roll
 #
 # Half of the binaries this repository publishes carry BoringSSL inside them
 # (tools/boringssl.mjs). Whatever upstream fixes reaches the servers running
-# those binaries only through a release from here, so the release is automatic:
+# those binaries only through a release from here. This workflow finds and
+# proves the new snapshot; it commits, tags and publishes nothing:
 #
 #   plan     once a week: has upstream cut a version tag newer than the pin?
 #   verify   the WHOLE ci.yml gate, on every platform, built against that tag -
 #            before anything is committed.
-#   release  only when verify is green: commit the new pin and its release
-#            note, bump the patch version, tag, create the GitHub Release, and
-#            start release.yml on the tag (which rebuilds, re-tests and
-#            publishes to npm, exactly as for a hand-made release).
-#   report   anything red opens (or updates) an issue instead of releasing.
+#   ready    verify is green: an issue says the tag passed and how to roll it.
+#   report   anything red opens (or updates) an issue.
 #
-# Upstream tags a snapshot every two to three weeks, so that is the cadence of
-# these releases. Run it by hand (workflow_dispatch) when a fix cannot wait for
-# Tuesday; untick `release` to stop after verify.
+# Upstream tags a snapshot every few weeks. A verified one is rolled by hand:
+# `npm run boringssl:roll`, build, `npm test`, commit tools/boringssl.json. It
+# then goes out with the next release - or in a patch release of its own when
+# a fix cannot wait - through tools/release.mjs and release.yml like any other
+# release (tools/release.mjs refuses a release on a pin that has gone stale,
+# so this cannot be forgotten).
 #
-# What this needs from the repository settings:
-#   - the workflow may push to main and create tags. If main is protected
-#     against direct pushes, store a token that may bypass that as the secret
-#     ROLL_TOKEN (a fine-grained token with contents:write on this repository).
-#     Without the secret the workflow's own token is used.
-#   - release.yml is a trusted publisher on npm for every @morojs/engine*
-#     package (it already is); the dispatch below runs that same file.
+# Run it by hand (workflow_dispatch) to check now instead of on Tuesday. It
+# needs nothing from the repository settings: it reads the repository and
+# writes issues.
 on:
   schedule:
     - cron: '23 5 * * 2' # Tuesdays 05:23 UTC
   workflow_dispatch:
-    inputs:
-      release:
-        description: 'Cut a patch release when the new BoringSSL passes the gate'
-        type: boolean
-        default: true
 
 permissions:
   contents: read
@@ -69,74 +61,82 @@ jobs:
     with:
       boringssl_pin: ${{ needs.plan.outputs.to }}@${{ needs.plan.outputs.commit }}
 
-  release:
+  # Nothing red: say what is ready, and close what this run settles. The issue
+  # of a tag that passed the gate stays open until the pin is that tag.
+  ready:
     needs: [plan, verify]
-    if: needs.plan.outputs.changed == 'true' && (github.event_name == 'schedule' || inputs.release)
+    if: >-
+      always() && needs.plan.result == 'success' &&
+      (needs.plan.outputs.changed != 'true' || needs.verify.result == 'success')
     runs-on: ubuntu-latest
     permissions:
-      contents: write # the pin commit, the release commit, the tag, the GitHub Release
-      actions: write # start release.yml on the new tag
+      issues: write
     env:
+      GH_TOKEN: ${{ github.token }}
+      CHANGED: ${{ needs.plan.outputs.changed }}
       ROLL_FROM: ${{ needs.plan.outputs.from }}
       ROLL_TO: ${{ needs.plan.outputs.to }}
       ROLL_COMMIT: ${{ needs.plan.outputs.commit }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: main
-          token: ${{ secrets.ROLL_TOKEN || github.token }}
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        with:
-          node-version: 24
-      # The release is cut as "the last release on a newer BoringSSL": only
-      # from the commit the gate above ran on, and only when that commit is
-      # the last release itself. Commits waiting for the next release, a
-      # release candidate, or a push made while the gate was running stop the
-      # roll here (and `report` says so) instead of being published with it.
-      - name: Main is the last release, and is what was verified
-        run: node tools/boringssl.mjs releasable --verified="$GITHUB_SHA"
-      - name: Commit the new pin and its release note
+      - name: Open, keep or close the issues
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          node tools/boringssl.mjs roll --to="$ROLL_TO" --note
-          # The tag must still name the commit that was verified.
-          test "$(node -p "require('./tools/boringssl.json').commit")" = "$ROLL_COMMIT"
-          git add tools/boringssl.json CHANGELOG.md changelog/
-          git commit -m "BoringSSL $ROLL_FROM -> $ROLL_TO"
-      # Bumps every version, commits, tags, pushes main and the tag. The build
-      # and smoke gate it would run locally is what `verify` just did, on every
-      # platform; its own check of the pin against upstream still runs.
-      - name: Bump, tag, push
-        run: node tools/release.mjs patch --skip-checks
-      # A Release created with the workflow token does not fire `release`
-      # events (GitHub's rule against workflows triggering workflows), so the
-      # publish workflow is started explicitly, on the tag.
-      - name: GitHub Release, then publish
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          v="v$(node -p "require('./packages/engine/package.json').version")"
-          gh release create "$v" --title "$v" --notes-file "changelog/$v.md" --verify-tag
-          gh workflow run release.yml --ref "$v"
-          echo "Released $v with BoringSSL $ROLL_TO; npm publish is running in release.yml" >> "$GITHUB_STEP_SUMMARY"
+          set -eu
+          READY="passed the gate and is ready to roll"
+          FAILED="did not go through"
+          # The open issues of this workflow, as "<number><TAB><title>".
+          open() {
+            gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 100 --search "BoringSSL in:title" \
+              --json number,title --jq '.[] | "\(.number)\t\(.title)"'
+          }
+          # Close every open "BoringSSL ..." issue whose title ends with $1,
+          # except the one titled $2. $3 is the closing comment.
+          close() {
+            open | while IFS="$(printf '\t')" read -r number title; do
+              case "$title" in "BoringSSL "*"$1") ;; *) continue ;; esac
+              [ "$title" = "$2" ] && continue
+              gh issue close "$number" --repo "$GITHUB_REPOSITORY" --comment "$3"
+            done
+          }
+
+          if [ "$CHANGED" != "true" ]; then
+            # The pin is upstream's newest tag: nothing is waiting any more.
+            close "$READY" "" "The pinned BoringSSL is upstream's newest tag now. Run: $RUN_URL"
+            close "$FAILED" "" "The pinned BoringSSL is upstream's newest tag now. Run: $RUN_URL"
+            exit 0
+          fi
+
+          close "roll to $ROLL_TO $FAILED" "" "BoringSSL $ROLL_TO passed the whole gate in a later run: $RUN_URL"
+          close "roll $FAILED" "" "A later run went through: $RUN_URL"
+
+          title="BoringSSL $ROLL_TO $READY"
+          close "$READY" "$title" "Upstream has moved on: BoringSSL $ROLL_TO passed the gate. Run: $RUN_URL"
+          echo "BoringSSL $ROLL_TO passed the gate. Nothing was committed or published." >> "$GITHUB_STEP_SUMMARY"
+          if open | cut -f2- | grep -qxF "$title"; then
+            exit 0 # already said, by an earlier week's run
+          fi
+          gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "BoringSSL $ROLL_TO ($ROLL_COMMIT) passed the whole CI gate on every platform, in place of the pinned $ROLL_FROM. Nothing was committed or published. Run: $RUN_URL
+
+          To roll it: \`npm run boringssl:roll\`, build, \`npm test\`, commit \`tools/boringssl.json\`. It goes out with the next release, or in a patch release of its own when a fix cannot wait.
+
+          This issue closes by itself once the pin is upstream's newest tag."
 
   report:
-    needs: [plan, verify, release]
-    if: always() && (needs.plan.result == 'failure' || needs.verify.result == 'failure' || needs.release.result == 'failure')
+    needs: [plan, verify]
+    if: always() && (needs.plan.result == 'failure' || needs.verify.result == 'failure')
     runs-on: ubuntu-latest
     permissions:
       issues: write
     env:
       GH_TOKEN: ${{ github.token }}
       ROLL_TO: ${{ needs.plan.outputs.to }}
-      RESULTS: plan=${{ needs.plan.result }} verify=${{ needs.verify.result }} release=${{ needs.release.result }}
+      RESULTS: plan=${{ needs.plan.result }} verify=${{ needs.verify.result }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - name: Open or update the issue
         run: |
           title="BoringSSL roll${ROLL_TO:+ to $ROLL_TO} did not go through"
-          body="The scheduled BoringSSL update stopped before a release ($RESULTS). The published binaries stay on the previous snapshot until this is resolved. Run: $RUN_URL"
+          body="The BoringSSL check did not pass ($RESULTS): the newer snapshot is not ready to roll. The published binaries stay on the pinned one until this is resolved. Run: $RUN_URL"
           existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')
           if [ -n "$existing" ]; then
             gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"

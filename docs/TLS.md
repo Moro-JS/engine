@@ -141,7 +141,7 @@ Bundling moves a duty: a fix made in BoringSSL reaches a server running this
 engine only through an engine release, where a fix in OpenSSL reaches it
 through a Node.js release. BoringSSL publishes no security advisories; it
 publishes dated snapshots (`0.YYYYMMDD.N`) every two to three weeks. So the
-engine follows every snapshot, automatically, and refuses to let its copy grow
+engine tests every snapshot, automatically, and refuses to let its copy grow
 old by accident:
 
 - **One pin.** `tools/boringssl.json` names the upstream tag and the commit it
@@ -151,9 +151,10 @@ old by accident:
 - **A weekly roll** (`.github/workflows/boringssl-roll.yml`). When upstream has
   a newer tag, the whole CI gate — every suite, the sanitizers, every published
   binary on every platform — runs against it *before* anything is committed.
-  Green, and the workflow commits the pin, cuts a patch release and publishes
-  it to npm. Red, and it opens an issue and releases nothing. It can be started
-  by hand when a fix cannot wait for Tuesday.
+  Green, and it opens an issue saying the snapshot is ready: it ships with the
+  next release. Red, and it opens an issue saying what failed. A scheduled run
+  commits and publishes nothing. When a fix cannot wait for the next release,
+  the snapshot goes out in a patch release of its own, made like any other.
 - **A release gate.** `tools/release.mjs` asks upstream before every release
   and refuses to cut one when a newer snapshot exists and the pinned one is
   more than 21 days old (`node tools/boringssl.mjs check`). `--allow-stale-tls`

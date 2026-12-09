@@ -137,8 +137,8 @@ if (!readFileSync(join(root, 'CHANGELOG.md'), 'utf8').includes(`changelog/${note
 // A release ships BoringSSL inside half its binaries, and that copy is the
 // only one its users get: no release goes out on a pin that upstream has
 // moved past for longer than the roll cadence. This is the gate on a
-// developer's machine; the scheduled workflow (boringssl-roll.yml) is what
-// normally keeps the pin fresh.
+// developer's machine; the scheduled workflow (boringssl-roll.yml) has
+// normally tested the newer snapshot already and said that it is ready.
 try {
   const tlsPin = checkPin();
   if (tlsPin.stale) {

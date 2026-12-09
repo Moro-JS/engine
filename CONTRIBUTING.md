@@ -103,15 +103,18 @@ the platform packages) clears it, or the next candidate replaces it.
 ## The bundled TLS library
 
 `tools/boringssl.json` pins the BoringSSL snapshot the published binaries
-carry. Nobody is expected to maintain it by hand:
+carry. Nobody is expected to watch upstream by hand:
 `.github/workflows/boringssl-roll.yml` checks upstream every week, runs the
-whole CI gate against a newer snapshot, and on green commits the pin and
-publishes a patch release by itself; on red it opens an issue. It releases
-only when `main` is exactly the last release: with commits for the next
-release on `main` it stops (and opens the issue), and the pin moves with
-that next release. To move the pin
-yourself (`node tools/boringssl.mjs roll`), rebuild and run `npm test` before
-committing. `node tools/boringssl.mjs check` says whether the pin is stale;
+whole CI gate against a newer snapshot, and opens an issue with the result -
+green: the snapshot is ready to roll; red: what failed. A scheduled run
+commits and publishes nothing. To roll a verified snapshot, move the pin
+(`node tools/boringssl.mjs roll`), rebuild, run `npm test` and commit
+`tools/boringssl.json`. It goes out with the next release; `tools/release.mjs`
+refuses a release on a stale pin, so the next release cannot leave it behind.
+When a fix cannot wait, cut a patch release for it the usual way
+(`node tools/boringssl.mjs roll --note` also writes that release's note).
+
+`node tools/boringssl.mjs check` says whether the pin is stale;
 `git config core.hooksPath .githooks` runs that check on every push (it warns,
 it never blocks).
 
