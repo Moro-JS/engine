@@ -17,6 +17,7 @@
 #include <memory>
 
 #include "flat_map.h"
+#include "handoff.h"
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -411,6 +412,9 @@ struct Connection {
   // KiB, less what has been read of it since (Server, "What a connection
   // brings"). 0 for one that was not asked, or brought 16 KiB or less.
   uint8_t freshKiB = 0;
+  // The interval of its server in which something was last read from it
+  // (Server::handTick_, "Handing connections over"). In the same padding.
+  uint16_t handSeen = 0;
   // The kernel's count of this connection's output not yet acknowledged by
   // the peer, as the sweep numbered unsentSweep found it (Server::onSweep,
   // tKernelUnsent): looked at for a connection the stall rule is about to
@@ -713,6 +717,17 @@ class Server {
   // probe().connections, for this server: the connections it holds, and how
   // many of them are at rest.
   size_t openConnections() const { return conns_.size(); }
+  // "Handing connections over": whether this server is in a group, and what
+  // it has given to and taken from the others of it.
+  bool handGrouped() const {
+#if !defined(_WIN32)
+    return handOpen_;
+#else
+    return false;
+#endif
+  }
+  uint64_t handedOut() const { return handOut_; }
+  uint64_t handedIn() const { return handIn_; }
   size_t restingConnections() const { return resting_; }
   // Request states kept for the next request (the pool, and the request
   // objects HTTP/2 keeps), and the heap storage they hold (probe()).
@@ -881,6 +896,9 @@ class Server {
 
     listenUp_ = true;
     joinBudget();
+#if !defined(_WIN32)
+    handJoin();
+#endif
 
     // Start the connection sweep. Granularity adapts to the shortest enabled
     // timeout (capped at 4s, floored at 250ms) so short timeouts still fire
@@ -3820,20 +3838,7 @@ class Server {
       ::close(fd);
       return;
     }
-    Connection* c = new Connection();
-    c->server = this;
-    c->freshKiB = brings;
-    mem_->fresh += size_t{brings} * 1024;
-    c->handle.data = c;
-    uv_tcp_init(loop_, &c->handle);
-    liveHandles_++;  // balanced by onCloseFree's decrement
-    if (uv_tcp_open(&c->handle, fd) != 0) {
-      ::close(fd);
-      uv_close(reinterpret_cast<uv_handle_t*>(&c->handle), onCloseFree);
-      return;
-    }
-    attachConnection(c);
-    uv_read_start(reinterpret_cast<uv_stream_t*>(&c->handle), onAlloc, onRead);
+    uvTakeFd(fd, brings);
   }
 
   // The socket is closed here and now, as libuv closes a listener of its
@@ -4747,6 +4752,20 @@ class Server {
 #endif
   }
 
+  // Something was read from `c`: it is counted, once an interval, among the
+  // connections that bring this server its work ("Handing connections
+  // over"), and on the libuv transport the read is also what finds an
+  // interval over (handDue).
+  MORO_ALWAYS_INLINE void handMark(Connection* c) {
+    if (c->handSeen != handTick_) {
+      c->handSeen = handTick_;
+      handActive_++;
+    }
+#if !defined(_WIN32)
+    handDue();
+#endif
+  }
+
   static void onRead(uv_stream_t* handle, ssize_t nread, const uv_buf_t* buf) {
     Connection* c = static_cast<Connection*>(handle->data);
     Server* s = c->server;
@@ -4786,6 +4805,7 @@ class Server {
     if (c->inputClosed) return;
     c->idleTicks = 0;
     c->stallTicks = 0;
+    handMark(c);
     if (!restQueue_.empty()) drainRest();
     wake(c);
     reading_ = c;
@@ -4971,6 +4991,7 @@ class Server {
     if (c->inputClosed) return;
     c->idleTicks = 0;  // activity: reset the idle sweep counter
     c->stallTicks = 0;
+    handMark(c);
 
     if (c->tls) {
       // Ciphertext: pump through the TLS transform; decrypted bytes re-enter the exact plaintext path below via dispatchPlaintext. Outbound ciphertext (handshake flights, key updates, alerts) must go to the wire even when the pump reports failure.
@@ -6422,7 +6443,495 @@ class Server {
   }
 
   // The uring listener (the uv listener handle is closed by the caller).
+
+#if !defined(_WIN32)
+  // ---- Handing connections over (src/handoff.h says why) ----
+  //
+  // A server that listens with reusePort, without TLS, joins the group of
+  // its address, whatever its transport (not on Windows, which has no
+  // reusePort). From then on it says,
+  // every kHandMs of its loop's turns, how many of its connections something
+  // was read from in that time and how much of the time its loop was not
+  // waiting. A server that finds itself busy, with more such connections
+  // than the group's servers have on average by a quarter and one, gives the
+  // excess to the servers that are idle and have fewer than the average:
+  // each its share of what they lack, and each giver its share of what is
+  // given, worked out from the same figures on every thread, so that two
+  // busy servers giving in the same instant fill the idle ones once and not
+  // twice.
+  //
+  // Only a connection at rest is given (handMovable): its descriptor is all
+  // there is of it. The giver takes it off its books as a close would and
+  // lets go of the socket without closing the connection (epollHandOff,
+  // uringHandOff, uvHandOff: each transport has its own way), the descriptor goes into
+  // the taker's inbox, and the taker's loop accepts it as it accepts any
+  // other. Unread bytes wait in the socket meanwhile and are reported to the
+  // taker. A taker that stopped taking in between leaves the connection with
+  // the giver.
+  //
+  // What it does not do: a thread that is busy with one connection keeps it
+  // (a connection is not divided); connections under TLS, HTTP/2 and
+  // WebSocket connections stay where they were accepted (their state is
+  // more than a descriptor); nothing moves from a thread that is not busy,
+  // however unevenly its connections lie, since nothing is waiting there;
+  // and nothing moves to a thread that is busy, however few connections it
+  // has, since its time is taken.
+  static constexpr uint64_t kHandIntervalMs = 100;  // an interval (EpollLoop::kHandMs is the same)
+  static constexpr uint32_t kHandBusy = 768;      // of 1024: a loop this busy may give
+  static constexpr uint32_t kHandIdle = 512;      // ...and one no busier than this may take
+  static constexpr uint64_t kHandStaleMs = 350;   // a member that has said nothing for this long has had no turns
+  static constexpr uint8_t kHandRest = 2;         // intervals a giver waits to see what its giving did
+
+  void handJoin() {
+    if (handOpen_ || !limits_.reusePort || !limits_.handoff || tlsEnabled_ || !handoff::allowed()) return;
+    sockaddr_storage bound{};
+    int len = sizeof(bound);
+    if (!tBoundName(&bound, &len) || len <= 0) return;
+    auto me = std::make_shared<handoff::Member>();
+    me->wake.data = this;
+    if (uv_async_init(loop_, &me->wake, onHandWake) != 0) return;
+    // Like the notification handle: descriptors can only arrive while this
+    // server has a listener, which keeps the loop alive on its own.
+    uv_unref(reinterpret_cast<uv_handle_t*>(&me->wake));
+    liveHandles_++;  // balanced in onHandWakeClosed
+    me->open = true;
+    hand_ = me;
+    handKey_.assign(reinterpret_cast<const char*>(&bound), static_cast<size_t>(len));
+    handGroup_ = handoff::join(handKey_, me);
+    handOpen_ = true;
+    uv_loop_configure(loop_, UV_METRICS_IDLE_TIME);
+#if defined(__linux__)
+    if (kind_ == TransportKind::Epoll) {
+      epoll_->handOn = true;  // its intervals end with the loop's turns (EpollLoop::finishTurn)
+      return;
+    }
+    if (kind_ == TransportKind::Uring) {
+      uring_->handOn = true;  // ...and the ring's with its reaps (UringLoop::reap)
+      return;
+    }
+#endif
+    // The libuv transport has no turn of its own to end: a read that finds
+    // the interval over arms this handle, which runs before the loop's next
+    // poll (handDue, onHandPrepare). Before the poll and not after it: a
+    // response written to a stream is complete when its write callback has
+    // run, which is at the start of the next iteration, so after a poll
+    // every connection that was just answered still has a write to its name
+    // and none of the busy ones is at rest.
+    handCheck_.data = this;
+    uv_prepare_init(loop_, &handCheck_);
+    uv_unref(reinterpret_cast<uv_handle_t*>(&handCheck_));
+    liveHandles_++;  // balanced by onServerHandleClosed (handLeave)
+    handCheckInit_ = true;
+    handNext_ = uv_now(loop_) + kHandIntervalMs;
+    handUv_ = true;
+  }
+
+  // With the listener: nothing more is taken, what was on its way in is
+  // taken now (or closed, with a server that is closing), and nothing more
+  // is given.
+  void handLeave() {
+    if (!handOpen_) return;
+    handOpen_ = false;
+    handUv_ = false;
+    handoff::leave(handKey_, handGroup_, hand_);
+    handGroup_.reset();
+    std::vector<int> late;
+    {
+      std::lock_guard<std::mutex> hold(hand_->lock);
+      hand_->open = false;
+      late.swap(hand_->inbox);
+    }
+    handAdopt(late);
+    uv_close(reinterpret_cast<uv_handle_t*>(&hand_->wake), onHandWakeClosed);
+    if (handCheckInit_) {
+      handCheckInit_ = false;
+      handCheckOn_ = false;
+      uv_prepare_stop(&handCheck_);
+      uv_close(reinterpret_cast<uv_handle_t*>(&handCheck_), onServerHandleClosed);
+    }
+  }
+  static void onHandWakeClosed(uv_handle_t* h) {
+    Server* s = static_cast<Server*>(h->data);
+    s->hand_.reset();  // (givers that still hold it find it shut)
+    s->liveHandles_--;
+    s->checkFullyClosed();  // may delete s
+  }
+
+  static void onHandWake(uv_async_t* h) {
+    Server* s = static_cast<Server*>(h->data);
+    if (!s->hand_) return;
+    std::vector<int> fds;
+    {
+      std::lock_guard<std::mutex> hold(s->hand_->lock);
+      fds.swap(s->hand_->inbox);
+    }
+    s->handAdopt(fds);
+  }
+  void handAdopt(const std::vector<int>& fds) {
+    for (int fd : fds) {
+      if (closeRequested_) {
+        ::close(fd);
+        continue;
+      }
+      handIn_++;
+      handTakeFd(fd);
+    }
+  }
+  // A descriptor becomes a connection of this server, as an accepted one
+  // does.
+  void handTakeFd(int fd) {
+#if defined(__linux__)
+    if (kind_ == TransportKind::Epoll) {
+      epollAcceptFd(fd, 0);
+      return;
+    }
+    if (kind_ == TransportKind::Uring) {
+      if (uring_->dead) ::close(fd);  // (between the ring's death and the move to epoll: nothing can read it)
+      else uringAcceptFd(fd, 0);
+      return;
+    }
+#endif
+    uvTakeFd(fd, 0);
+  }
+
+  // The libuv transport: called for every read while this server is in a
+  // group, and arms the handle when the interval is over.
+  MORO_ALWAYS_INLINE void handDue() {
+    if (handUv_ && uv_now(loop_) >= handNext_ && !handCheckOn_) [[unlikely]] {
+      handCheckOn_ = true;
+      uv_prepare_start(&handCheck_, onHandPrepare);
+    }
+  }
+  static void onHandPrepare(uv_prepare_t* h) {
+    Server* s = static_cast<Server*>(h->data);
+    s->handCheckOn_ = false;
+    uv_prepare_stop(&s->handCheck_);
+    const uint64_t now = uv_hrtime();
+    const uint64_t idle = uv_metrics_idle_time(s->loop_);
+    uint32_t busy = 0;  // (the first interval has no beginning to measure from)
+    if (s->handAt_ != 0 && now > s->handAt_) {
+      const uint64_t span = now - s->handAt_;
+      const uint64_t waited = idle - s->handIdle_;
+      busy = waited >= span ? 0 : static_cast<uint32_t>((span - waited) * 1024 / span);
+    }
+    s->handAt_ = now;
+    s->handIdle_ = idle;
+    s->handNext_ = uv_now(s->loop_) + kHandIntervalMs;
+    s->handInterval(now / 1000000, busy, true);
+  }
+
+  // The end of one of this server's intervals (EpollLoop::handInterval,
+  // onHandPrepare).
+  void handInterval(uint64_t nowMs, uint32_t busy, bool clean) {
+    if (!handOpen_) return;
+    const uint32_t active = handActive_;
+    const uint16_t interval = handTick_;
+    handActive_ = 0;
+    if (++handTick_ == 0) handTick_ = 1;
+    handoff::Member& me = *hand_;
+    uint32_t room = UINT32_MAX;
+    if (limits_.maxConnections) {
+      room = conns_.size() < limits_.maxConnections ? static_cast<uint32_t>(limits_.maxConnections - conns_.size()) : 0;
+    }
+    me.active.store(active, std::memory_order_relaxed);
+    me.busy.store(busy, std::memory_order_relaxed);
+    me.room.store(room, std::memory_order_relaxed);
+    me.stamp.store(nowMs, std::memory_order_relaxed);
+    if (handRest_ != 0) {
+      handRest_--;
+      return;
+    }
+    if (!clean || busy < kHandBusy || active < 2) return;
+    // Connections that came to rest in a write's completion are waiting to
+    // have their request state taken back (queueRest); nothing of theirs is
+    // on the stack at the end of an interval.
+    if (!restQueue_.empty()) drainRest();
+    handGive(nowMs, active, interval);
+  }
+
+  // More than the average by a quarter and one: what a server must have to
+  // give, so that servers with about as much as each other leave each other
+  // alone, and so that one connection is never passed around.
+  static bool handAbove(double active, double mean) { return active > mean * 1.25 + 1.0; }
+
+  MORO_NOINLINE void handGive(uint64_t nowMs, uint32_t active, uint16_t interval) {
+    std::vector<std::shared_ptr<handoff::Member>> all;
+    {
+      std::lock_guard<std::mutex> hold(handGroup_->lock);
+      all = handGroup_->members;
+    }
+    const size_t n = all.size();
+    if (n < 2) return;
+    // What each member last said. One that has said nothing lately has had
+    // no turns: it is idle and has nothing.
+    struct Said {
+      uint32_t active, busy, room;
+    };
+    std::vector<Said> said(n);
+    uint64_t total = 0;
+    for (size_t i = 0; i < n; i++) {
+      handoff::Member& m = *all[i];
+      if (&m == hand_.get()) {
+        said[i] = {active, 1024, 0};
+      } else {
+        const uint64_t at = m.stamp.load(std::memory_order_relaxed);
+        const bool lately = at != 0 && nowMs - at <= kHandStaleMs;
+        said[i] = {lately ? m.active.load(std::memory_order_relaxed) : 0,
+                   lately ? m.busy.load(std::memory_order_relaxed) : 0, m.room.load(std::memory_order_relaxed)};
+      }
+      total += said[i].active;
+    }
+    const double mean = static_cast<double>(total) / static_cast<double>(n);
+    if (!handAbove(active, mean)) return;
+    // What the givers have over the average, this one among them, and what
+    // the takers lack of it.
+    const double mine = active - mean;
+    double over = mine;
+    double lacking = 0;
+    struct Taker {
+      size_t member;
+      double lacks;
+    };
+    std::vector<Taker> takers;
+    for (size_t i = 0; i < n; i++) {
+      if (all[i].get() == hand_.get()) continue;
+      const Said& s = said[i];
+      if (s.busy >= kHandBusy && handAbove(s.active, mean)) {
+        over += s.active - mean;
+      } else if (s.busy <= kHandIdle && s.active < mean && s.room != 0) {
+        const double lacks = std::min(mean - s.active, static_cast<double>(s.room));
+        takers.push_back({i, lacks});
+        lacking += lacks;
+      }
+    }
+    if (takers.empty() || lacking <= 0) return;
+    const size_t count = static_cast<size_t>(std::min(mine, lacking * mine / over));
+    if (count == 0) return;
+    // The connections: the ones that brought work in the interval that just
+    // ended, and can go as they are.
+    std::vector<Connection*> going;
+    going.reserve(count);
+    for (Connection* c : conns_) {
+      if (c->handSeen != interval || !handMovable(c)) continue;
+      going.push_back(c);
+      if (going.size() == count) break;
+    }
+    if (going.empty()) return;
+    // Dealt out by what each taker lacks, the fractions carried from one
+    // taker to the next.
+    const double each = static_cast<double>(going.size()) / lacking;
+    double due = 0;
+    size_t next = 0;
+    for (const Taker& t : takers) {
+      due += t.lacks * each;
+      const size_t upto = std::min(going.size(), static_cast<size_t>(due + 0.5));
+      for (; next < upto; next++) handOff(going[next], all[t.member]);
+    }
+    handRest_ = kHandRest;
+  }
+
+  // At rest, plain HTTP/1 and nothing of it anywhere but in its descriptor:
+  // no request state, nothing counted in the buffer budget, nothing queued
+  // to write or written and not yet completed, no close under way, and not
+  // the connection a read or a batch further up the stack is working on.
+  bool handMovable(const Connection* c) const {
+    if (c->rq != nullptr || !c->resting || c->restQueued || c->tls != nullptr || c->held != 0 || c->counted != 0 ||
+        !quiet(c) || c->finSent || c->shutdownReq != nullptr || c == reading_ || c == batchLoopConn_) {
+      return false;
+    }
+#if defined(__linux__)
+    if (kind_ == TransportKind::Epoll) {
+      return c->ep.state == 1 && !c->ep.wantOut && !c->ep.eofSeen && !c->ep.inFlush && !c->ep.completionPending &&
+             !c->ep.writeError && c->ep.wqHead == nullptr && c->ep.pendingBytes == 0 && c->ep.recvFlags == 0;
+    }
+    if (kind_ == TransportKind::Uring) {
+      // Reading through its multishot receive, which is in flight and not
+      // being called back, and nothing of a send anywhere.
+      return c->ring.state == 1 && c->ring.recvArmed && !c->ring.recvCancel && !c->ring.sendInflight &&
+             !c->ring.eofSeen && c->ring.wqHead == nullptr && c->ring.pendingBytes == 0 && c->ring.held == nullptr &&
+             !c->ring.heldEof && !uring_->dead;
+    }
+#endif
+    return c->uvQueued == 0 && uv_is_closing(reinterpret_cast<const uv_handle_t*>(&c->handle)) == 0;
+  }
+
+  void handOff(Connection* c, const std::shared_ptr<handoff::Member>& to) {
+#if defined(__linux__)
+    if (kind_ == TransportKind::Epoll) {
+      epollHandOff(c, to);
+      return;
+    }
+    if (kind_ == TransportKind::Uring) {
+      uringHandOff(c, to);
+      return;
+    }
+#endif
+    uvHandOff(c, to);
+  }
+
+  // What doClose does for a connection at rest, short of the transport's
+  // close: it leaves this server's books.
+  void handUnbook(Connection* c) {
+    c->closing = true;
+    c->inputClosed = true;
+    conns_.erase(c);
+    mem_->conns--;
+    if (!pressSeen_.empty()) pressSeen_.erase(c);
+#if defined(__linux__)
+    if (c->freshKiB != 0) freshTaken(c, SIZE_MAX);
+#endif
+    c->resting = false;
+    resting_--;
+  }
+
+#if defined(__linux__)
+  // The epoll transport: the watcher is closed, and the descriptor goes on
+  // from the watcher's close callback (as a closed connection's is closed
+  // from there, and for the same reason: libuv has let go of it by then).
+  void epollHandOff(Connection* c, const std::shared_ptr<handoff::Member>& to) {
+    handUnbook(c);
+    // A receive buffer this thread had made smaller for its own crowd is
+    // the system's size again: the taker fits it to its own, if it must.
+    if (c->rcvExp != 0) {
+      const int half = static_cast<int>(systemRcvBuf() / 2);  // the kernel doubles what it is given
+      ::setsockopt(c->ep.fd, SOL_SOCKET, SO_RCVBUF, &half, sizeof(half));
+    }
+    handGoing_.emplace(c, to);
+    handOut_++;
+    c->ep.state = 2;
+    epoll_->forget(c);
+    uv_poll_stop(&c->ep.poll);
+    uv_close(reinterpret_cast<uv_handle_t*>(&c->ep.poll), onConnPollMoved);
+  }
+  static void onConnPollMoved(uv_handle_t* h) {
+    Connection* c = static_cast<Connection*>(h->data);
+    Server* s = c->server;
+    const int fd = c->ep.fd;
+    c->ep.fd = -1;
+    std::shared_ptr<handoff::Member> to;
+    auto it = s->handGoing_.find(c);
+    if (it != s->handGoing_.end()) {
+      to = std::move(it->second);
+      s->handGoing_.erase(it);
+    }
+    if (!to || !handoff::post(*to, fd)) {
+      // The taker stopped taking while the watcher was closing. The
+      // connection stays here, unless this server is closing as well.
+      s->handOut_--;
+      if (s->closeRequested_) ::close(fd);
+      else s->epollAcceptFd(fd, 0);
+    }
+    s->freeConnection(c);  // may delete the Server (checkFullyClosed)
+  }
+#endif
+
+#if defined(__linux__)
+  // The io_uring transport: a receive is in flight on the connection, and
+  // the kernel may complete it at any moment until it has been called back.
+  // So the connection is first taken from its receive the way a paced one is
+  // (state 0: what the receive completes from here on is set aside,
+  // uringSetAside) - only it is not put on the loop's list, so nothing reads
+  // its socket either - and the receive is cancelled. When the last
+  // completion that names it is in (uringHandDone, from uringFreeIfDone), it
+  // goes if nothing was set aside: the descriptor is all there is of it
+  // again. If something was - a request arrived in that moment - it stays
+  // and is served here as a paced connection is, what was set aside first.
+  void uringHandOff(Connection* c, const std::shared_ptr<handoff::Member>& to) {
+    c->ring.state = 0;
+    uringCancelRecv(c);
+    if (!c->ring.recvCancel) {
+      c->ring.state = 1;  // no submission entry to cancel with: it stays as it was
+      return;
+    }
+    handGoing_.emplace(c, to);
+  }
+  // True when `c` was freed.
+  MORO_NOINLINE bool uringHandDone(Connection* c) {
+    if (c->ring.inflight != 0 || c->ring.recvArmed || c->ring.recvCancel) return false;  // completions still due
+    auto it = handGoing_.find(c);
+    if (it == handGoing_.end()) return false;  // paced in the ordinary way
+    std::shared_ptr<handoff::Member> to = std::move(it->second);
+    handGoing_.erase(it);
+    if (c->ring.held == nullptr && !c->ring.heldEof && !c->ring.eofSeen && !c->closing && !closeRequested_ &&
+        c->rq == nullptr && c->resting && handoff::post(*to, c->ring.fd)) {
+      handUnbook(c);
+      handOut_++;
+      c->ring.fd = -1;  // the taker's now: nothing here closes it
+      c->ring.state = 3;
+      freeConnection(c);
+      return true;
+    }
+    // Something arrived while the receive was being called back, or the
+    // taker has stopped taking: served here, on the loop's list.
+    uring_->pace(c);
+    return false;
+  }
+#endif
+
+  // The libuv transport: a stream cannot be made to let go of its socket,
+  // but closing a descriptor closes a connection only when it was the last
+  // one that named it. The taker is given a second descriptor of the same
+  // socket, and the stream is closed with the first.
+  void uvHandOff(Connection* c, const std::shared_ptr<handoff::Member>& to) {
+    uv_os_fd_t own;
+    if (uv_fileno(reinterpret_cast<const uv_handle_t*>(&c->handle), &own) != 0) return;
+    const int fd = ::fcntl(static_cast<int>(own), F_DUPFD_CLOEXEC, 0);
+    if (fd < 0) return;  // (out of descriptors: the connection stays)
+    if (!handoff::post(*to, fd)) {
+      ::close(fd);  // the taker stopped taking: nothing has changed here
+      return;
+    }
+#if defined(__linux__)
+    // (A receive buffer made smaller for this thread's crowd goes back to
+    // the system's size, as on epoll; the socket is the one both name.)
+    if (c->rcvExp != 0) {
+      const int half = static_cast<int>(systemRcvBuf() / 2);
+      ::setsockopt(static_cast<int>(own), SOL_SOCKET, SO_RCVBUF, &half, sizeof(half));
+    }
+#endif
+    handUnbook(c);
+    handOut_++;
+    uv_read_stop(reinterpret_cast<uv_stream_t*>(&c->handle));
+    uv_close(reinterpret_cast<uv_handle_t*>(&c->handle), onCloseFree);
+  }
+  // An accepted (or handed-over) descriptor becomes a libuv stream of this
+  // server's.
+  void uvTakeFd(int fd, uint8_t brings) {
+    Connection* c = new Connection();
+    c->server = this;
+    c->freshKiB = brings;
+    mem_->fresh += size_t{brings} * 1024;
+    c->handle.data = c;
+    uv_tcp_init(loop_, &c->handle);
+    liveHandles_++;  // balanced by onCloseFree's decrement
+    if (uv_tcp_open(&c->handle, fd) != 0) {
+      ::close(fd);
+      uv_close(reinterpret_cast<uv_handle_t*>(&c->handle), onCloseFree);
+      return;
+    }
+    attachConnection(c);
+    uv_read_start(reinterpret_cast<uv_stream_t*>(&c->handle), onAlloc, onRead);
+  }
+
+  std::shared_ptr<handoff::Member> hand_;       // this server's place in its group; null outside one
+  std::shared_ptr<handoff::Group> handGroup_;
+  std::string handKey_;                         // the address the group is of, as getsockname gave it
+  bool handOpen_ = false;                       // in the group, giving and taking
+  bool handUv_ = false;                         // ...on the libuv transport (handDue)
+  bool handCheckInit_ = false;                  // handCheck_ made, to be closed with the listener
+  bool handCheckOn_ = false;                    // ...and armed for this iteration
+  uint8_t handRest_ = 0;                        // intervals left of a giver's wait
+  uv_prepare_t handCheck_;                      // the libuv transport's end of an interval
+  uint64_t handNext_ = 0;                       // when its interval ends (uv_now)
+  uint64_t handAt_ = 0;                         // where the clock and the loop's idle time stood when it began
+  uint64_t handIdle_ = 0;
+  std::unordered_map<Connection*, std::shared_ptr<handoff::Member>> handGoing_;  // given, their watcher closing (epoll) or their receive being called back (io_uring): who they are for
+#endif  // !_WIN32
+
   void tCloseListener() {
+#if !defined(_WIN32)
+    handLeave();
+#endif
 #if defined(__linux__)
     if (kind_ == TransportKind::Uring) uringCloseListener();
     if (kind_ == TransportKind::Epoll) epollCloseListener();
@@ -6490,6 +6999,11 @@ class Server {
     // loop turn (onPacer) and keeps the loop turning while there are any.
     std::vector<Connection*> paced;
     std::vector<Connection*> pacedTurn;  // onPacer's working copy, kept for its storage
+    // "Handing connections over": as on the epoll loop (EpollLoop::handOn).
+    bool handOn = false;
+    uint64_t handNext = 0;
+    uint64_t handAt = 0;
+    uint64_t handIdle = 0;
     uv_idle_t pacer;
     bool pacerOn = false;
 
@@ -6804,6 +7318,24 @@ class Server {
       }
       if (!dead && ring.pending()) flush();
       inReap = 0;
+      if (handOn && !dead && uv_now(loop) >= handNext) [[unlikely]] handInterval();
+    }
+    // The end of an interval of "Handing connections over", found at the end
+    // of a reap (EpollLoop::handInterval is the same, at the end of a turn).
+    MORO_NOINLINE void handInterval() {
+      const uint64_t now = uv_hrtime();
+      const uint64_t idle = uv_metrics_idle_time(loop);
+      uint32_t busy = 0;
+      if (handAt != 0 && now > handAt) {
+        const uint64_t span = now - handAt;
+        const uint64_t waited = idle - handIdle;
+        busy = waited >= span ? 0 : static_cast<uint32_t>((span - waited) * 1024 / span);
+      }
+      handAt = now;
+      handIdle = idle;
+      handNext = uv_now(loop) + 100;
+      for (Server* s : servers) s->handInterval(now / 1000000, busy, true);
+      if (!dead && ring.pending()) flush();  // (the cancels of what is being given)
     }
 
     void rearmStarved() {
@@ -7287,6 +7819,7 @@ class Server {
   // close().
   void uringCloseConn(Connection* c) {
     if (c->ring.state >= 2) return;
+    if (!handGoing_.empty()) handGoing_.erase(c);  // (closed while its receive was being called back: it goes nowhere)
     if (c->ring.state == 0) uring_->unpace(c);
     c->ring.state = 2;
     uring_->linkClosing(c);
@@ -7330,6 +7863,9 @@ class Server {
   }
 
   void uringFreeIfDone(Connection* c) {
+    if (c->ring.state == 0 && !handGoing_.empty()) [[unlikely]] {
+      if (uringHandDone(c)) return;
+    }
     if (c->ring.state == 3 && c->ring.inflight == 0) {
       uring_->unlinkClosing(c);
       freeConnection(c);
@@ -7413,6 +7949,7 @@ class Server {
     epoll_ = ep;
     if (ep->emfileFd < 0) ep->emfileFd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
     ep->servers.insert(this);
+    if (handOpen_) ep->handOn = true;  // its intervals end with the epoll loop's turns from here on
     uv_poll_start(&listenPoll_, UV_READABLE, onListenPoll);
     return true;
   }
@@ -7502,6 +8039,13 @@ class Server {
     bool spinActive = false;
     bool spinClosed = false;
     int emfileFd = -1;
+    // "Handing connections over": a server of this loop is in a group, when
+    // the interval being counted ends (uv_now), and where the clock and the
+    // loop's idle time stood when it began.
+    bool handOn = false;
+    uint64_t handNext = 0;
+    uint64_t handAt = 0;
+    uint64_t handIdle = 0;
     std::vector<Connection*> completions;  // fully-sent queued writes to complete
     std::vector<Connection*> ready;  // sockets the poll phase reported this turn, each once; served by settle()
     std::vector<Connection*> readySpare;  // empty; the storage a turn's service hands to `ready` for the next turn
@@ -8136,6 +8680,32 @@ class Server {
         }
       }
       if (!completions.empty() || !ready.empty()) armCheck();
+      if (handOn && uv_now(loop) >= handNext) [[unlikely]] handInterval();
+    }
+    // The end of an interval of "Handing connections over", found at the end
+    // of a turn: a loop with nothing to do has no turns, says nothing, and is
+    // taken by the others to be idle for as long as it says nothing. How
+    // busy the loop was is what libuv measured of its waiting (Node has it
+    // measure, for performance.eventLoopUtilization; handJoin asks as well).
+    static constexpr uint64_t kHandMs = 100;
+    MORO_NOINLINE void handInterval() {
+      const uint64_t now = uv_hrtime();
+      const uint64_t idle = uv_metrics_idle_time(loop);
+      // The first interval has no beginning to measure from: nothing is
+      // given on its account.
+      uint32_t busy = 0;
+      if (handAt != 0 && now > handAt) {
+        const uint64_t span = now - handAt;
+        const uint64_t waited = idle - handIdle;
+        busy = waited >= span ? 0 : static_cast<uint32_t>((span - waited) * 1024 / span);
+      }
+      handAt = now;
+      handIdle = idle;
+      handNext = uv_now(loop) + kHandMs;
+      // Nothing is given from a turn that is not over (a completion pass that
+      // ran out, a socket reported since): the next interval will do.
+      const bool clean = completions.empty() && ready.empty();
+      for (Server* s : servers) s->handInterval(now / 1000000, busy, clean);
     }
     MORO_NOINLINE void settleSliced() {
       const uint64_t dbg0 = debug ? uv_hrtime() : 0;
@@ -8703,6 +9273,10 @@ class Server {
   std::vector<std::string> bodyPool_;  // empty strings with capacity; see HttpParser::bodyPool
   std::vector<ReqState*> rqPool_;      // request states of connections at rest; see wake/rest
   size_t resting_ = 0;                 // connections in conns_ that are at rest
+  uint16_t handTick_ = 1;              // the interval being counted ("Handing connections over"; never 0)
+  uint32_t handActive_ = 0;            // connections something was read from in it
+  uint64_t handOut_ = 0;               // connections given to another server of the group
+  uint64_t handIn_ = 0;                // ...and taken from one
   std::vector<Connection*> restQueue_; // at rest, their state to be given back; see queueRest
   BufferBudget* const mem_ = &threadState().budget;  // the calling thread's buffer budget
   size_t heldSum_ = 0;                 // Connection::held over this server's connections

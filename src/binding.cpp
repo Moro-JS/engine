@@ -397,6 +397,25 @@ class ByteSource {
           }
         }
         view_.reset();
+      } else if (!threadState().byteScratchInUse) {
+        // A two-byte string, encoded from its code units where they lie
+        // (1.3.0): Utf8Value measures the string, allocates, and then writes
+        // it a unit at a time, which a body of mostly ASCII text with a few
+        // characters past Latin-1 in it spent longer in than in anything
+        // else the engine did for it. The bytes are the ones Utf8Value
+        // writes.
+        view_.emplace(iso, s);
+        if (!view_->is_one_byte()) {
+          threadState().byteScratchInUse = true;
+          usedScratch_ = true;
+          text::utf16ToUtf8(view_->data16(), view_->length(), threadState().byteScratch);
+          view_.reset();
+          data_ = threadState().byteScratch.data();
+          size_ = threadState().byteScratch.size();
+          valid_ = true;
+          return;
+        }
+        view_.reset();
       }
 #else
       // Node 20/22 (V8 < 12.9, no ValueView): malloc-free copy for ASCII
@@ -1367,6 +1386,10 @@ static void Serve(const FunctionCallbackInfo<Value>& args) {
     Local<Value> rp;
     if (opts->Get(ctx, str(iso, "reusePort")).ToLocal(&rp) && rp->IsBoolean()) {
       limits.reusePort = rp->BooleanValue(iso);
+    }
+    Local<Value> ho;
+    if (opts->Get(ctx, str(iso, "handoff")).ToLocal(&ho) && ho->IsBoolean()) {
+      limits.handoff = ho->BooleanValue(iso);
     }
     Local<Value> na;
     if (opts->Get(ctx, str(iso, "allowNonAsciiTarget")).ToLocal(&na) && na->IsBoolean()) {
@@ -2408,6 +2431,14 @@ static void Probe(const FunctionCallbackInfo<Value>& args) {
 #else
   setCap("socketBudget", false);
 #endif
+  // Servers of one address on several threads hand connections at rest to
+  // one another when one is busy and others are not (the handoff option,
+  // probe().handoff; the epoll and libuv transports, not on Windows).
+#if !defined(_WIN32)
+  setCap("handoff", true);
+#else
+  setCap("handoff", false);
+#endif
   set("capabilities", caps);
   // The TLS library this binary terminates TLS with: "boringssl" (carried in
   // the addon; `version` is the upstream tag it was pinned to) or "openssl"
@@ -2499,6 +2530,22 @@ static void Probe(const FunctionCallbackInfo<Value>& args) {
     (void)turns->Set(ctx, str(iso, "cut"), Number::New(iso, static_cast<double>(cut))).FromMaybe(false);
     (void)turns->Set(ctx, str(iso, "waiting"), Number::New(iso, static_cast<double>(waiting))).FromMaybe(false);
     set("turns", turns);
+    // The calling thread's servers that are in a group with those of other
+    // threads, and the connections they have given to and taken from them.
+    size_t grouped = 0;
+    uint64_t given = 0, taken = 0;
+    for (const auto& entry : threadState().servers) {
+      const JsServer* js = entry.second;
+      if (js == nullptr || js->server == nullptr) continue;
+      if (js->server->handGrouped()) grouped++;
+      given += js->server->handedOut();
+      taken += js->server->handedIn();
+    }
+    Local<Object> hand = Object::New(iso);
+    (void)hand->Set(ctx, str(iso, "servers"), Number::New(iso, static_cast<double>(grouped))).FromMaybe(false);
+    (void)hand->Set(ctx, str(iso, "given"), Number::New(iso, static_cast<double>(given))).FromMaybe(false);
+    (void)hand->Set(ctx, str(iso, "taken"), Number::New(iso, static_cast<double>(taken))).FromMaybe(false);
+    set("handoff", hand);
   }
   if (g_countCalls) {
     // Per-thread fast/slow hit counters (MORO_ENGINE_FASTCALL_STATS=1 at load).

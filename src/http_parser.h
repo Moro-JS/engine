@@ -201,6 +201,11 @@ struct HttpLimits {
   size_t memoryBudget = 0;
   // Bind with SO_REUSEPORT so several engine instances (worker threads or processes) can listen on one port and the kernel load-balances accepts. POSIX only; a no-op on Windows, which has no equivalent semantics.
   bool reusePort = false;
+  // With reusePort on Linux: this server and the others of its address, on
+  // other threads of the process, hand connections at rest to one another
+  // when one of them is busy and others are not (Server, "Handing
+  // connections over"). On unless set to false.
+  bool handoff = true;
   // WebSocket: cap on a complete (reassembled) message payload.
   size_t wsMaxMessageSize = 16 * 1024 * 1024;
   // WebSocket send backpressure: if a slow consumer lets the write queue grow past this, the connection is shed with 1013 rather than buffering without bound (a send-backpressure defense). 0 = unlimited.

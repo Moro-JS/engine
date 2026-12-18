@@ -59,6 +59,12 @@ serve(callbacks: {
   reusePort?: boolean;         // default false. SO_REUSEPORT so several engine instances
                                // (cluster workers / worker threads) share one port with
                                // kernel-balanced accepts. POSIX only; ignored on Windows.
+  handoff?: boolean;           // 1.3.0 (capabilities.handoff), default true. With reusePort (so
+                               // not on Windows): the servers of one address, on the
+                               // threads of one process, hand plain HTTP/1.1 connections that
+                               // are between requests to one another when one thread is busy
+                               // and others are not. false: a connection stays with the thread
+                               // that accepted it. See "Work that lands on one thread"
   // Runtime-configurable limits (previously compile-time constants).
   // Values are defaults, not caps; nonsense values (0 where 0 is meaningless)
   // are ignored in favor of the default.
@@ -290,6 +296,10 @@ endWith(reqId, chunk: string | ArrayBuffer | Uint8Array | Buffer): void; // exac
 // turns: { cut, waiting } - 1.2.4: the calling thread's loop under load: turns that used up their
 //                               // time slice, and sockets waiting for a later turn now (see "A
 //                               // loop that falls behind"); zeros unless the transport is epoll
+// handoff: { servers, given, taken } - 1.3.0: the calling thread's servers that share their
+//                               // address with servers on other threads, and the connections
+//                               // they have handed to those and been handed by them (see "Work
+//                               // that lands on one thread"); zeros where nothing is handed over
 // fastCallStats: { <fn>: { fast, slow } } - only with MORO_ENGINE_FASTCALL_STATS=1 at load
 // transport: 'epoll' | 'uring' | 'uv' - the I/O transport: epoll on Linux by default (the
 //   engine's own readiness loop), io_uring when MORO_ENGINE_TRANSPORT=uring and the kernel and
@@ -905,6 +915,63 @@ quiet. Measured on a worker thread that had loaded a framework and an
 application: 24.0 MB of heap before, 14.1 MB after. It is a synchronous
 collection, so call it once per isolate after start-up, not on a request
 path; the heap grows again as load needs it.
+
+## Work that lands on one thread
+
+(1.3.0; Linux and macOS, on every transport; `handoff`, on by default.)
+Servers on several threads that listen on one address with `reusePort` are dealt its
+connections by the kernel: by a hash of the peer's address and port, once,
+when the connection is made. Connections come out even. The work does not
+have to: a reverse proxy keeps a pool of a few connections and sends
+everything down them, clients that all reconnected after a restart stay
+where they landed, one caller is busy and a thousand are quiet. The threads
+those connections were dealt to run flat out and their requests wait on one
+another, while the threads beside them have nothing to do.
+
+So the servers of one address, on the threads of one process, tell each
+other every tenth of a second how many of their connections brought them
+something to read and how much of the time their loop was not waiting. A
+server whose loop was busy for three quarters of the time or more, and that
+has more such connections than the servers have on average (by a quarter
+and one), hands the excess to the servers whose loops were idle for half
+the time or more and that have fewer than the average. Each of those gets
+its share of what it lacks; when several servers give at once each gives
+its share, worked out from the same figures, so the idle ones are filled
+once.
+
+What is handed over is a plain HTTP/1.1 connection between requests: one
+with no request being read, parsed or answered, nothing written and not yet
+sent, and no close under way. All there is of such a connection is its
+socket; the thread that takes it treats it as one it accepted, and the
+connection's next request is read there. Bytes the peer had already sent
+wait in the socket and are read by the new thread. An application sees no
+difference: the engine gives JS request ids, never a connection, and any
+connection of the address could have been dealt to any of its threads to
+begin with.
+
+On macOS this matters more than on Linux: its kernel does not spread the
+connections of a shared port at all and may give every one of them to the
+same thread, so that a server of several threads there served on one.
+Windows has no `reusePort`: a port has one thread, and there is nobody to
+hand a connection to.
+
+What does not move:
+
+- a connection under TLS, an HTTP/2 connection, a WebSocket (there is more
+  to them than a socket);
+- a connection in the middle of a request, a response or a close;
+- anything from a thread that keeps up, however its connections lie: nothing
+  waits there;
+- anything to a thread that is itself busy, however few connections it has;
+- the one connection that keeps a thread busy by itself: a connection is not
+  divided.
+
+`maxConnections` is counted per server, and a server is not handed
+connections beyond it as far as the giver can tell (the figure is a tenth
+of a second old); one that arrives anyway is kept. `handoff: false` leaves a
+server out, and `MORO_ENGINE_HANDOFF=0` every server of the process;
+`probe().handoff` counts what a thread's servers have given and taken.
+Servers in different processes (`cluster`) do not hand connections over.
 
 ## A loop that falls behind
 

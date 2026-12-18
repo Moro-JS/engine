@@ -81,6 +81,12 @@ export interface EngineCapabilities {
    *  the memoryBudget option, probe().bufferBudget). False on macOS and
    *  Windows; engines before 1.2.5 do not report it. */
   socketBudget: boolean;
+  /** Servers of one address on several threads hand connections at rest to
+   *  one another when one is busy and others are not (the `handoff` option,
+   *  probe().handoff). True on Linux and macOS, on every transport; false on
+   *  Windows, where one port has one thread; engines before 1.3.0 do not
+   *  report it. */
+  handoff: boolean;
   /** Engine-side upgrades (setWsAutoUpgrade) are safe together with batched
    *  dispatch (onRequestBatch). Engines 1.1.15 to 1.1.21 report
    *  wsAutoUpgrade and batchDispatch without this flag and must not be given
@@ -232,6 +238,12 @@ export interface EngineProbeResult {
    *  sockets still to serve. `waiting`: sockets waiting for a later turn
    *  now. Both are zero on a loop that is keeping up. */
   turns?: { cut: number; waiting: number };
+  /** 1.3.0: connections handed between the servers of one address (the
+   *  `handoff` option), for the calling thread. `servers`: its servers that
+   *  are in a group with those of other threads now. `given`: connections
+   *  they have handed to another thread since they started; `taken`: the
+   *  ones they were handed. Zeros where nothing is handed over. */
+  handoff?: { servers: number; given: number; taken: number };
   /** Per-thread fast/slow hit counters per hot entry point - present only when
    *  MORO_ENGINE_FASTCALL_STATS=1 was set when the addon loaded (test/CI proof
    *  that the fast path is taken). */
@@ -370,6 +382,22 @@ export interface ServeOptions {
    *  processes) can share one port with kernel-load-balanced accepts —
    *  required for clustering. POSIX only; ignored on Windows. Default false. */
   reusePort?: boolean;
+  /** With `reusePort` (Linux and macOS, on every transport; Windows has no
+   *  reusePort): this server and the
+   *  others of its address, on other threads of the process, hand
+   *  connections to one another when one of them is busy and others are
+   *  not. The kernel deals connections out evenly; the work they bring is
+   *  often not even (a proxy's few pooled connections, clients that all
+   *  reconnected at once, one busy caller among quiet ones), and a thread
+   *  that got the work used to keep all of it. What moves is a plain
+   *  HTTP/1.1 connection between requests: its next request is read on
+   *  another thread. Connections under TLS, HTTP/2 and WebSocket
+   *  connections stay where they were accepted, and nothing moves from a
+   *  thread that keeps up. `false` keeps every connection on the thread
+   *  that accepted it; MORO_ENGINE_HANDOFF=0 does so for the whole
+   *  process. Default true. Since 1.3.0 (capabilities.handoff,
+   *  probe().handoff). */
+  handoff?: boolean;
   /** Max bytes for the request line + all headers; larger heads are rejected
    *  (431). Must be > 0. Default 65536. */
   maxHeadSize?: number;

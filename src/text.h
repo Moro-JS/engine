@@ -60,6 +60,84 @@ inline void latin1ToUtf8(const uint8_t* p, size_t n, std::string& out) {
   }
 }
 
+// UTF-16 (a two-byte V8 string's code units) -> UTF-8, byte for byte what
+// String::Utf8Value writes: a surrogate pair is one four-byte sequence and a
+// surrogate without its other half is U+FFFD. Output replaces `out`.
+//
+// Text that needs a two-byte string is rarely all outside ASCII: a JSON
+// document with a few names in Greek or an emoji in it is still mostly
+// quotes, digits and Latin letters. So a run of ASCII is taken sixteen units
+// a step - four words OR-ed together, tested once and narrowed - and a unit
+// outside ASCII is encoded on its own,
+// along with the ones that follow it until ASCII comes back, so text with
+// no ASCII to speak of does not pay for the test on every unit.
+//
+// Three bytes a unit is the worst case (a pair is four bytes for two units).
+inline void utf16ToUtf8(const uint16_t* p, size_t n, std::string& out) {
+  out.resize(n * 3);
+  char* const begin = out.data();
+  char* o = begin;
+  size_t i = 0;
+  while (i < n) {
+    while (i + 16 <= n) {
+#if defined(_WIN32) || (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+      // Four units to a word. A word of ASCII has no bit set outside the low
+      // seven of each unit; its four low bytes are brought together by two
+      // shifts (0x00dd00cc00bb00aa -> 0x0000ddcc0000bbaa -> 0xddccbbaa).
+      uint64_t w[4];
+      std::memcpy(w, p + i, 32);
+      if ((w[0] | w[1] | w[2] | w[3]) & 0xFF80FF80FF80FF80ULL) break;
+      for (size_t k = 0; k < 4; ++k) {
+        uint64_t t = (w[k] | (w[k] >> 8)) & 0x0000FFFF0000FFFFULL;
+        const uint32_t four = static_cast<uint32_t>(t | (t >> 16));
+        std::memcpy(o + 4 * k, &four, 4);
+      }
+#else
+      uint16_t any = 0;
+      for (size_t k = 0; k < 16; ++k) any |= p[i + k];
+      if (any & 0xFF80) break;
+      for (size_t k = 0; k < 16; ++k) o[k] = static_cast<char>(p[i + k]);
+#endif
+      o += 16;
+      i += 16;
+    }
+    // Unit by unit: the tail, and from a unit outside ASCII until one inside
+    // it has been written.
+    while (i < n) {
+      const uint32_t c = p[i++];
+      if (c < 0x80) {
+        *o++ = static_cast<char>(c);
+        if (i + 16 <= n) break;
+        continue;
+      }
+      if (c < 0x800) {
+        *o++ = static_cast<char>(0xC0 | (c >> 6));
+        *o++ = static_cast<char>(0x80 | (c & 0x3F));
+        continue;
+      }
+      uint32_t cp = c;
+      if (c - 0xD800u < 0x800u) {
+        // A surrogate: the high half with its low half after it is a code
+        // point past U+FFFF, anything else is replaced.
+        if (c < 0xDC00 && i < n && static_cast<uint32_t>(p[i]) - 0xDC00u < 0x400u) {
+          cp = 0x10000u + ((c - 0xD800u) << 10) + (static_cast<uint32_t>(p[i]) - 0xDC00u);
+          ++i;
+          *o++ = static_cast<char>(0xF0 | (cp >> 18));
+          *o++ = static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+          *o++ = static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+          *o++ = static_cast<char>(0x80 | (cp & 0x3F));
+          continue;
+        }
+        cp = 0xFFFD;
+      }
+      *o++ = static_cast<char>(0xE0 | (cp >> 12));
+      *o++ = static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+      *o++ = static_cast<char>(0x80 | (cp & 0x3F));
+    }
+  }
+  out.resize(static_cast<size_t>(o - begin));
+}
+
 // Hash for the engine's small string-keyed tables that are looked up per
 // request with the request's own path or a header name (StringMap,
 // flat_map.h). Keys are short, so a word at a time through a
