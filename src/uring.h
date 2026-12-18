@@ -876,36 +876,63 @@ inline ProbeResult probeMode(const RingMode& mode) {
       ::close(ep);
       break;
     }
-    struct epoll_event out;
-    int woke = ::epoll_wait(ep, &out, 1, 500);
-    if (woke < 0 && errno == EINTR) woke = ::epoll_wait(ep, &out, 1, 500);
-    ::close(ep);
-    if (woke <= 0 || !(out.events & EPOLLIN)) {
+    const auto wakes = [&] {
+      struct epoll_event out;
+      int woke = ::epoll_wait(ep, &out, 1, 500);
+      if (woke < 0 && errno == EINTR) woke = ::epoll_wait(ep, &out, 1, 500);
+      return woke > 0 && (out.events & EPOLLIN);
+    };
+    // Run task work and reap the one completion a byte makes; then the wake
+    // is taken back, as the loop takes it (what an eventfd counted while the
+    // completion was posted goes with it).
+    bool multishotOk = false;
+    const auto reaps = [&] {
+      if (ring.enter(0, abi::IORING_ENTER_GETEVENTS) < 0) return false;
+      bool got = false;
+      ring.forEachCqe([&](const abi::io_uring_cqe& c) {
+        if (c.user_data == 1 && c.res == 1 && hasBuffer(c)) {
+          got = true;
+          multishotOk = hasMore(c);
+          bufs.recycle(bufferId(c));
+        }
+      });
+      if (efd >= 0) {
+        uint64_t n;
+        if (::read(efd, &n, sizeof(n)) < 0) { /* the wake was the signal; the counter value is irrelevant */ }
+      }
+      return got;
+    };
+    if (!wakes()) {
+      ::close(ep);
       result.reason = mode.eventfd ? "eventfd did not wake epoll after a completion (DEFER_TASKRUN)"
                                    : "ring fd did not wake epoll after a completion";
       break;
     }
-    if (efd >= 0) {
-      uint64_t n;
-      if (::read(efd, &n, sizeof(n)) < 0) { /* the wake was the signal; the counter value is irrelevant */ }
-    }
-    // Run task work, reap.
-    if (ring.enter(0, abi::IORING_ENTER_GETEVENTS) < 0) break;
-    bool got = false;
-    bool multishotOk = false;
-    ring.forEachCqe([&](const abi::io_uring_cqe& c) {
-      if (c.user_data == 1 && c.res == 1 && hasBuffer(c)) {
-        got = true;
-        multishotOk = hasMore(c);
-        bufs.recycle(bufferId(c));
-      }
-    });
-    if (!got) {
+    if (!reaps()) {
+      ::close(ep);
       result.reason = "multishot recv did not complete";
       break;
     }
     if (!multishotOk) {
+      ::close(ep);
       result.reason = "multishot recv unsupported (no F_MORE)";
+      break;
+    }
+    // And again, twice: the loop sleeps between one request and the next,
+    // and each of them has to wake it. A kernel can signal the first piece of
+    // deferred work a ring is given and none after it (Ubuntu's 7.0.0, on a
+    // DEFER_TASKRUN ring: the eventfd is signalled when a completion is
+    // posted, which is inside our own enter, and not when work is queued for
+    // one). The check above passes there, and a thread with nothing else to
+    // wake it then answered each request at its next timer, a second later.
+    bool again = true;
+    for (int round = 0; round < 2 && again; round++) {
+      again = ::write(sv[1], "x", 1) == 1 && wakes() && reaps() && multishotOk;
+    }
+    ::close(ep);
+    if (!again) {
+      result.reason = mode.eventfd ? "eventfd woke epoll for the first completion only (DEFER_TASKRUN)"
+                                   : "ring fd woke epoll for the first completion only";
       break;
     }
     // Cancel + close: both must complete.

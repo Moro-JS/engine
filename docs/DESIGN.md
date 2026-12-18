@@ -92,7 +92,14 @@ registered eventfd is implemented as the ring's first-choice mode (`uring.h`,
 completions stay queued as local task work until the engine's own
 `io_uring_enter(GETEVENTS)` runs them as one batch, so the per-completion
 round trip that cost the CPU above is paid once per wake. The 1.1.6 mode
-remains selectable with `MORO_ENGINE_URING_TASKRUN=coop` for A/B runs.
+remains selectable with `MORO_ENGINE_URING_TASKRUN=coop` for A/B runs, and is
+what a kernel runs that does not keep the eventfd's contract: the start-up
+check (`uring.h`, `probeMode`) requires a wake-up for each of three
+completions, the wake taken back after each as the loop takes it. Ubuntu's
+7.0.0 signals the eventfd for the first piece of deferred work only, passed
+a one-completion check, and left a sleeping worker thread to serve its ring
+from the sweep timer, a second a request (1.3.1; 6.11 and 7.0.14 signal
+every time).
 These numbers predate the epoll transport: since 1.1.10 the Linux default is
 the engine's own socket path on libuv's epoll, not libuv streams, and the
 open comparison is epoll against io_uring on bare metal (`docs/ROADMAP.md`).

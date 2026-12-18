@@ -13,6 +13,9 @@
 //   - process.exit() inside a worker with the server open: same
 //   - two workers sharing one port with reusePort both serve
 //   - a child process that process.exit()s with the server open exits 0
+//   - a worker that is asleep is woken by each request, the first on a
+//     connection and the ones after it (the io_uring transport waits on an
+//     eventfd or on its ring, and a kernel can signal either only once)
 //
 // Run with: node --test
 
@@ -323,5 +326,46 @@ describe('worker_threads', { skip }, () => {
     assert.equal(r.status, 0, `stderr: ${r.stderr}`);
     assert.equal(r.stdout.trim(), 'terminated');
     assert.ok(!/threw/.test(r.stderr), r.stderr);
+  });
+
+  // The worker has nothing to do between requests: its loop is asleep, and
+  // what wakes it is the transport's own descriptor. Ubuntu's 7.0.0 kernel
+  // signalled a DEFER_TASKRUN ring's eventfd for the first piece of deferred
+  // work only; the ring's probe passed, and a worker then answered at its
+  // next timer, a second after the request (1.3.0 probes for it). A stall on
+  // a loaded machine is allowed for: three quarters of the answers in time.
+  it('a worker that is asleep answers each request as it arrives', T, async () => {
+    const port = await freePort();
+    const w = spawnWorker(`
+      import { parentPort } from 'node:worker_threads';
+      const { default: engine } = await import(${JSON.stringify(ENGINE_ENTRY)});
+      const sid = engine.serve({ onRequest(reqId) { engine.respond(reqId, 200, null, 'ok'); }, onAborted() {} });
+      engine.listen(sid, '127.0.0.1', ${port});
+      parentPort.postMessage({ type: 'listening' });
+    `);
+    try {
+      await w.next((m) => m.type === 'listening');
+      const answered = (sock) =>
+        new Promise((resolve, reject) => {
+          const start = performance.now();
+          sock.once('data', () => resolve(performance.now() - start));
+          sock.once('error', reject);
+          sock.write(`GET / HTTP/1.1${CRLF}Host: t${CRLF}${CRLF}`);
+        });
+      const took = [];
+      for (let i = 0; i < 8; i++) {
+        const sock = net.connect(port, '127.0.0.1');
+        await new Promise((resolve, reject) => sock.once('connect', resolve).once('error', reject));
+        took.push(await answered(sock));  // the accept and the first read
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        took.push(await answered(sock));  // a read on a connection at rest
+        sock.destroy();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      const prompt = took.filter((ms) => ms < 500).length;
+      assert.ok(prompt >= 12, `answers within half a second: ${prompt} of ${took.length} (${took.map((ms) => Math.round(ms)).join(' ')} ms)`);
+    } finally {
+      await w.worker.terminate();
+    }
   });
 });
