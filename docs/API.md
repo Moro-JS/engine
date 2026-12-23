@@ -45,7 +45,8 @@ serve(callbacks: {
                                // (slow-read / zero-window DoS defense; capabilities.responseLimits).
                                // On HTTP/2 it also covers response bytes held back by the peer's
                                // flow-control windows: none of them sent for the budget -> close.
-  maxConnections?: number;     // default 0 = unlimited
+                               // On HTTP/3: none of what the client is owed acknowledged by it
+  maxConnections?: number;     // default 0 = unlimited. TCP and QUIC connections together (see "HTTP/3")
   maxPendingBytes?: number;    // default maxHeadSize + maxBodySize. Cap on input buffered
                                // while it cannot be dispatched (a handler is running, or the
                                // responses already given are waiting on the peer), counted
@@ -138,6 +139,39 @@ serve(callbacks: {
     headerTableSize?: number;        // default 4096
   };
 
+  // HTTP/3 (RFC 9114) over QUIC; 1.4.0, feature-detect via
+  // probe().capabilities.http3 - which is about the binary that was loaded:
+  // the one that carries BoringSSL has it, the one on node's OpenSSL does not
+  // (see "HTTP/3"). Off by default. Served beside HTTP/1.1 (and HTTP/2, with
+  // `http2`) at the same address: they on the TCP port, it on the UDP port of
+  // the same number. Needs `ssl` with TLS 1.3 allowed. A request on a stream
+  // reaches onRequest exactly as an HTTP/1 request does and is answered with
+  // the same calls. serve() THROWS when it cannot be had
+  // (MORO_ENGINE_HTTP3_NEEDS_TLS, _NEEDS_TLS13, _UNAVAILABLE), listen() when
+  // the UDP port is taken: it is never left out in silence. Not offered:
+  // 0-RTT, WebSocket over HTTP/3, server push, CONNECT.
+  http3?: boolean | {
+    altSvc?: boolean | string;       // default true: HTTP/1.1 responses, and the first ones of an
+                                     // HTTP/2 connection, carry Alt-Svc: h3=":<port>"; ma=86400,
+                                     // which is how a browser learns that there is HTTP/3. false:
+                                     // none. A string: that
+                                     // value (behind a proxy or a port mapping, where the port
+                                     // clients see is another one)
+    maxConcurrentStreams?: number;   // requests at once on a connection, default 256
+    initialWindowSize?: number;      // receive window of a request, default 1 MiB
+    connectionWindowSize?: number;   // ...and of a connection, default 8 MiB
+    maxHeaderListSize?: number;      // default: maxHeadSize
+    qpackMaxTableCapacity?: number;  // default 4096; 0 = no dynamic table
+    congestionControl?: 'cubic' | 'reno' | 'bbr';  // default 'cubic'
+    retryThreshold?: number;         // handshakes, on a thread, of clients that have not shown that
+                                     // they are at their address, before new ones have to do so
+                                     // first (a round trip more for them); default 256, and at
+                                     // most a quarter of maxConnections; 0 = always
+    socketBufferSize?: number;       // asked for as the UDP socket's receive and send buffer,
+                                     // default 4 MiB. Linux gives at most net.core.rmem_max and
+                                     // wmem_max (see "HTTP/3")
+  };
+
   // WebSocket permessage-deflate (RFC 7692; feature-detect via
   // probe().capabilities.wsDeflate). Off by default (preserves the
   // compression-oracle-free posture). boolean to enable with defaults, or an
@@ -165,8 +199,13 @@ updateSsl(serverId: number, ssl): void; // certificate rotation (capabilities.tl
                                        // when omitted; sessions issued before the update resume
                                        // after it only if the policy (minVersion, ciphers,
                                        // client-certificate settings and CAs) is unchanged.
-close(serverId: number): void;   // full teardown: stop accepting AND close every live
-                                 // connection; in-flight requests get onAborted
+close(serverId: number, callback?: () => void): void;
+                                 // full teardown: stop accepting AND close every live
+                                 // connection; in-flight requests get onAborted. The callback
+                                 // (1.4.0, capabilities.closeCallback) is called when all of
+                                 // it is gone and the ports are free: a moment later, or with
+                                 // HTTP/3 when its clients have what they were answered (see
+                                 // "HTTP/3"). A second close() with a callback is told, too
 
 // ---- request data (lazy; single crossing each) ----
 // methodIdx indexes METHODS = ['GET','POST','PUT','DELETE','PATCH','HEAD','OPTIONS','OTHER']
@@ -256,6 +295,7 @@ endWith(reqId, chunk: string | ArrayBuffer | Uint8Array | Buffer): void; // exac
 // capabilities (absent = all false): feature flags for consumers to
 // gate option passing on instead of version-sniffing:
 //   { limits: boolean, tls: boolean, http2: boolean, wsDeflate: boolean,
+//     http3: boolean,           // 1.4.0: the http3 option can be used - with THIS binary (see "HTTP/3")
 //     responseLimits: boolean,  // responseTimeoutMs / responseBackpressureLimit / maxUriSize parsed
 //     tlsPolicy: boolean,       // ssl.ciphers / ssl.ciphersuites / ssl.ecdhCurve parsed
 //     tlsReload: boolean,       // updateSsl(serverId, ssl) available
@@ -296,6 +336,10 @@ endWith(reqId, chunk: string | ArrayBuffer | Uint8Array | Buffer): void; // exac
 // turns: { cut, waiting } - 1.2.4: the calling thread's loop under load: turns that used up their
 //                               // time slice, and sockets waiting for a later turn now (see "A
 //                               // loop that falls behind"); zeros unless the transport is epoll
+//   + { batches, held, early } - 1.4.0: the batches its busy turns were served in, the writes
+//                               // held in them and sent together, and the times those were sent
+//                               // before their batch was done (see "A busy turn is served in
+//                               // batches")
 // handoff: { servers, given, taken } - 1.3.0: the calling thread's servers that share their
 //                               // address with servers on other threads, and the connections
 //                               // they have handed to those and been handed by them (see "Work
@@ -310,12 +354,13 @@ endWith(reqId, chunk: string | ArrayBuffer | Uint8Array | Buffer): void; // exac
 //   registered eventfd; coop: the 1.1.6 mode). The probe tries defer first;
 //   MORO_ENGINE_URING_TASKRUN=coop|defer pins one. Behaviour and wire bytes are identical.
 //     asyncNotify: boolean,     // onAborted/onWritable delivered on a later turn (never re-entrant)
-//     workerThreads: boolean }  // servers left open at thread/env teardown are closed by a cleanup hook
+//     workerThreads: boolean,   // servers left open at thread/env teardown are closed by a cleanup hook
+//     closeCallback: boolean }  // 1.4.0: close(serverId, callback)
 // notify: 'deferred' | 'sync' - the onAborted/onWritable delivery mode in effect
 probe(): { ok: boolean, version?: string, abi, platform, arch,
-           capabilities?: { limits: boolean, tls: boolean, http2: boolean, wsDeflate: boolean,
+           capabilities?: { limits: boolean, tls: boolean, http2: boolean, http3: boolean, wsDeflate: boolean,
                             responseLimits: boolean, tlsPolicy: boolean, tlsReload: boolean, staticRoutes: boolean,
-                            responseTemplates: boolean, callbackScope: boolean, asyncNotify: boolean, workerThreads: boolean,
+                            responseTemplates: boolean, callbackScope: boolean, asyncNotify: boolean, workerThreads: boolean, closeCallback: boolean,
                             batchDispatch: boolean, wsAutoUpgrade: boolean, wsAutoUpgradeBatch: boolean,
                             idleSparesDrainingResponse: boolean, fastCalls: boolean },
            notify?: 'deferred' | 'sync',
@@ -324,6 +369,7 @@ probe(): { ok: boolean, version?: string, abi, platform, arch,
            transport?: 'uv' | 'uring' | 'epoll', transportReason?: string, transportMode?: string,
            tls?: { library: 'boringssl' | 'openssl', version: string, date?: string,
                    reason: string, fallbackReason?: string },
+           quic?: { library: 'ngtcp2', version: string },   // 1.4.0; absent where http3 is false
            binary?: { path: string, version?: string },
            error?: string };
 // binary: the .node file that was loaded and the version of the platform
@@ -407,9 +453,9 @@ selectTls(library: 'boringssl' | 'openssl' | 'auto', ssl?: ServeOptions['ssl']):
   and the connection is closed behind it, which the client sees as a response
   cut short (a chunked body without its last chunk, a declared length not
   reached). The request is over, as after any `respond()`. A streamed
-  response is finished with `end()`. On HTTP/2 the status and headers given
-  are not sent either; the body given is sent as the rest of the stream and
-  ends it, as `end(body)` would.
+  response is finished with `end()`. On HTTP/2 and HTTP/3 the status and
+  headers given are not sent either; the body given is sent as the rest of the
+  stream and ends it, as `end(body)` would.
 - Out-of-range status codes are clamped to 500 (the status line grammar
   allows exactly three digits).
 - **Date header** injected automatically (cached, refreshed 1/sec).
@@ -677,6 +723,109 @@ or `client_no_context_takeover`, or window bits outside 9..15 or written with
 a leading zero. The next offer in the list is then considered. Several
 `Sec-WebSocket-Extensions` lines are read as one list (RFC 6455 §9.1).
 
+## HTTP/3
+
+`http3: true` serves HTTP/3 (RFC 9114) beside HTTP/1.1 and, with `http2`,
+HTTP/2: at the same address, on the UDP port with the number of the TCP port.
+A request on it is a request like any other - the same callbacks, the same
+accessors, static and parameter routes, prepared responses, streaming, batched
+dispatch - and nothing in a handler has to know (`getRemoteAddress()` is the
+address the client has now: over QUIC it may change during a connection).
+
+**What it takes.**
+
+- `ssl`, with TLS 1.3 allowed (`maxVersion`): there is no HTTP/3 without TLS.
+  Everything else in `ssl` holds for it as it does for TCP - ciphers and
+  groups, client certificates and their CAs, revocation lists, ticket keys -
+  and `updateSsl()` changes both.
+- The binary that carries BoringSSL, which is the default one. The one on
+  node's OpenSSL has no QUIC: with it `probe().capabilities.http3` is false
+  and `serve({ http3 })` throws `MORO_ENGINE_HTTP3_UNAVAILABLE`. A process that
+  needs OpenSSL (FIPS, an engine) serves HTTP/1.1 and HTTP/2 as before.
+- UDP reaching the server: in the firewall and the security group, in a
+  container's port mapping (`-p 443:443/tcp -p 443:443/udp`), through the load
+  balancer. A client that gets no answer over UDP goes on over TCP. Behind a
+  proxy that ends TLS (nginx, a CDN) HTTP/3 is the proxy's to serve, and the
+  engine needs none.
+- On Linux, room in the kernel's UDP buffers for traffic of any size. The
+  engine asks for `socketBufferSize` (4 MiB) and gets at most
+  `net.core.rmem_max` and `net.core.wmem_max`, 208 KiB on most distributions:
+  enough for a small service, and lost packets for a busy one. Set both to
+  4194304 or more on a host that serves HTTP/3 in earnest.
+
+**How clients find it.** A browser asks over TCP first. The server's HTTP/1.1
+responses, and the first sixteen of an HTTP/2 connection, carry
+`Alt-Svc: h3=":<port>"; ma=86400`, and the browser comes over QUIC the next time,
+for a day. `altSvc: false` leaves the
+field out; a string takes its place, for a server whose clients see another
+port than the one it listens on (`altSvc: 'h3=":443"; ma=86400'` behind a port
+mapping). A response that brings an `Alt-Svc` of its own then has two.
+Browsers do not take HTTP/3 from a server whose certificate they do not trust,
+a self-signed one of `localhost` included; `curl --http3-only -k` does.
+
+**Limits and timeouts** are the ones of `serve()`:
+
+| | over QUIC |
+| --- | --- |
+| `idleTimeoutMs` | the idle timeout the server announces; a client may announce a shorter one |
+| `requestTimeoutMs` | for the handshake (ten seconds at the most), and then for each request by itself: one that is not whole by then is answered 408 and no longer read, and the connection goes on - if the client then ends the request, as it is told to, within as long again |
+| `responseTimeoutMs` | how long a client may leave everything it is owed unacknowledged |
+| `maxHeadSize`, `maxHeaders`, `maxUriSize`, `maxBodySize` | as on HTTP/1: 431, 414, 413, on the stream |
+| `maxConnections` | TCP and QUIC connections together; a client over it is refused (CONNECTION_REFUSED). Handshakes of clients that have not shown that they are at their address take no room from TCP, and at most a quarter of it from other QUIC clients. Without it a process takes as many QUIC connections as it may have files open, which is what bounds TCP, and no more than fit into half of its memory (one at rest takes about 43 KB) |
+| `writeHighWaterMark` | per response: `write()` returns false above it, and `onWritable` follows. Per connection: while more than this waits to be sent, the client's next requests wait too, except those it marked as more urgent (`priority: u=...`) and up to six it marked as usable in parts (`i`) |
+| `responseBackpressureLimit` | per connection: it is closed when it is given more while over that many bytes of earlier answers wait that its client has not let the server send. One answer larger than the limit is delivered |
+| `memoryBudget` | counts what QUIC connections hold as well: requests until a handler has them, what has arrived ahead of bytes that are missing, and answers until they are acknowledged |
+
+A client may give up five hundred requests at once, and fifty a second after
+that; one that goes on faster is closed with `H3_EXCESSIVE_LOAD` (the HTTP/2
+rule, CVE-2023-44487).
+
+**Several threads** (`reusePort`). Each thread has a socket on the port, and
+the kernel picks one for a datagram by the addresses on it. The engine spreads
+connections more evenly than that: a new one goes to the thread that has
+fewest. A datagram that arrives at another thread than its connection's - the
+client changed networks, or its NAT gave it another port - is handed to the one
+that has it, and the connection goes on. Between processes (`cluster`) nothing
+is handed over: there, a client whose address changes may have to connect
+again.
+
+**Stopping.** `stopListening()` refuses new connections and tells the clients
+of the others to send no more requests (GOAWAY). What is in flight is answered;
+a request sent after that is refused so that the client can send it elsewhere
+(`H3_REQUEST_REJECTED`); and a connection with nothing left to answer is
+closed. (In a cluster of processes the kernel goes on dealing new clients to one
+that is stopping for as long as it has connections; they are refused, and try
+again or use TCP. Threads of one process pass them on to each other.)
+`close()` ends every connection. The requests handlers hold are aborted, as on
+the other protocols; what has been answered in full is still delivered, which
+over TCP is the kernel's doing: a connection with an answer on its way is closed
+when its client has all of it, or after three seconds, and every other one at
+once. Until then the process has something left to do, and the UDP port is in
+use (a server that the same thread starts on it gets it all the same);
+`close(serverId, callback)` says when it is over. `process.exit()` waits for
+nobody - call it from that callback -: what can be sent at once is sent, and the
+clients are told. Only a process that is killed leaves them to find out by
+themselves: the next one does not know their connections, and - unlike a TCP
+stack - cannot prove to them that it is the same server, so they wait for a
+timeout and connect again.
+
+**What it costs.** Most of QUIC happens in the process instead of the kernel:
+each packet is encrypted, sent, acknowledged and accounted for here. A request
+costs about half as much CPU again as over HTTP/2, for small responses and for
+files. On Linux the engine sends and receives up to 64 packets with one
+system call where the kernel can (`UDP_SEGMENT`, 4.18; `UDP_GRO`, 5.0);
+elsewhere it is one call for each. HTTP/3 is worth it for clients on networks
+that lose packets or change; between servers in one data centre it is not.
+
+**What it is made of.** The QUIC transport is ngtcp2, linked into the binary
+at a pinned commit like BoringSSL (`probe().quic` says which version;
+`tools/ngtcp2.mjs`). The sockets, the timers, HTTP/3 and QPACK are the
+engine's own (`docs/DESIGN.md`). Offered: QUIC versions 1 and 2, connection
+migration, path MTU discovery, ECN, key updates, Retry and address tokens,
+RFC 9218 priorities. Not offered: 0-RTT (its requests can be replayed),
+WebSocket over HTTP/3 (RFC 9220; browsers use HTTP/1.1 for them), server push,
+CONNECT, datagrams.
+
 ## Memory
 
 **A connection between requests holds no request state**
@@ -722,8 +871,10 @@ all connections hold together is counted as well:
 
 - *What is counted.* For each connection, the storage of the request it is
   still receiving (the parser's input buffer and the body, input kept behind
-  a response in flight, a WebSocket message being reassembled, an HTTP/2
-  session's bodies in flight, a header block still arriving in
+  a response in flight, a WebSocket message being reassembled, the requests
+  an HTTP/2 or HTTP/3 connection has in flight - the heads of those whose
+  bodies are still arriving, by what they decode to, and the room set aside
+  for the bodies - a header block still arriving in
   `CONTINUATION` frames and input it has kept) and of the response bytes
   its peer has not taken (the write queue, and what HTTP/2 flow control is
   holding back). Not counted: what a handler holds once a request is its
@@ -1038,6 +1189,68 @@ turn, instead of copied out and dropped: the rest of an upload that was
 answered 413 costs the server no copy and does not sit in a receive buffer
 while the connection lingers.
 
+## A busy turn is served in batches
+
+(1.4.0, the epoll transport.) When sixteen sockets or more have something to
+read in one turn of the loop, they are served in batches: the responses of up
+to sixteen of them are held as their handlers return, and sent one behind
+another when the last of the batch has been served. The handlers then run
+together and the sends run together, where every request used to take the
+processor from one to the other and back; and a peer that has several
+requests with the server - a proxy, a connection pool - is woken for their
+responses once and not once for each.
+
+Nothing about a response changes: not its bytes, not their order on any
+connection, not what `respond()`, `write()` or `wsSend()` returns. What is
+held is what a connection's own handlers have answered it with by the time
+they return, up to 8 KiB of it. What a handler sends to other connections -
+a WebSocket message to every member of a room, the answer to a request that
+was waiting - goes out as it is sent, as before, and so does a response of
+more than that, the last response of a connection, and everything on HTTP/2.
+
+A response that is held waits for the sockets served right after its own:
+
+- at most half of the sockets the turn began with, and never more than
+  fifteen others;
+- for two microseconds for each socket of the turn, and never more than a
+  tenth of a millisecond, as long as handlers take about as long as the one
+  before them. The clock is read after each socket, and what is held goes
+  when another like the last would take it past that. (The time is counted
+  from the return of the handler that gave the response.)
+- and for a handler that turns out to take longer. It cannot be interrupted,
+  so what was held when it began is sent when it returns. The engine keeps an
+  account of this: over time, what responses have been held past their time
+  may not exceed what batching saves, and while it does, turns are served one
+  socket at a time, as they were before 1.4.0. An application with slow
+  handlers among its fast ones is therefore not batched, or hardly; one whose
+  handlers are all slow never has a response waiting for another; and an
+  occasional pause (the garbage collector's) changes nothing.
+
+A turn of fewer than sixteen sockets is not batched, so a server that is not
+busy answers each request as soon as it can.
+
+Three things to know when a handler does something unusual:
+
+- One that blocks its thread (`Atomics.wait()`, `execSync()`) blocks
+  everything on it, and that includes what was held when it began. It must
+  not wait for another client to have *read* a response given on the same
+  thread a moment ago.
+- Over TLS a response given early in a handler used to leave before the
+  handler returned, and on a batched turn it leaves after, as a response on a
+  plaintext connection always has. (What is streamed with `write()` still
+  leaves as it is given.)
+- `process.exit()`, and an error that ends the process, send what is held
+  first. A process that is killed or aborts takes it along: the responses of
+  one batch at the most.
+
+`probe().turns` counts it: `batches`, the writes `held` in them, and how
+often those were sent `early`, before their batch was done.
+`MORO_ENGINE_TURN_BATCH=0` turns it off for the process. It is also off where
+reading the clock takes a quarter of a microsecond or more (a virtual machine
+whose clock source the C library cannot read by itself), since the clock is
+read once for every socket served. The libuv and io_uring transports send
+each response as it is given.
+
 ## Adding a native export (maintainers)
 
 A native function is declared in four places and `npm run check:exports`
@@ -1154,7 +1367,9 @@ opt-in (`MORO_ENGINE_TRANSPORT=uring`), for the reasons measured in
   margin, two agreeing probes to leave grouped, a stay on the winner that
   grows with the margin and with repeated wins and ends when the live rate
   moves 25% from what was probed or the peers reconnect en masse).
-  `MORO_ENGINE_SERVE_DEBUG=1` logs the decisions.
+  `MORO_ENGINE_SERVE_DEBUG=1` logs the decisions. A turn of sixteen sockets
+  or more is served in batches whose responses are sent together (1.4.0; "A
+  busy turn is served in batches").
 - **libuv streams** (`transport: 'uv'`): macOS, Windows, and Linux when
   `MORO_ENGINE_TRANSPORT=uv` (A/B runs, bisecting).
 - **io_uring** (`transport: 'uring'`): Linux 6.1+, when `MORO_ENGINE_TRANSPORT=uring`

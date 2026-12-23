@@ -39,13 +39,14 @@
 // session's, lose theirs there; trained on its own that binary came out 1.4%
 // slower per HTTPS request, so it is not).
 //
-// The bundled TLS library has a profile of its own, one per architecture:
-// after the engine's training, one more instrumented build - this time with
-// the library instrumented as well - runs the TLS and HTTP/2 groups, and
-// libssl is built from what they recorded (tools/boringssl.mjs,
-// prelinkBoringSsl). The engine's profiles above come from builds whose
-// library is not instrumented, so they hold the engine's counts only and the
-// engine's code does not change with the library's.
+// The bundled libraries (BoringSSL, and ngtcp2 for HTTP/3) have a profile of
+// their own, one per architecture: after the engine's training, one more
+// instrumented build - this time with the libraries instrumented as well - runs
+// the TLS, HTTP/2 and HTTP/3 groups, and libssl (tools/boringssl.mjs,
+// prelinkBoringSsl) and libngtcp2 are built from what they recorded. The
+// engine's profiles above come from builds whose libraries are not
+// instrumented, so they hold the engine's counts only and the engine's code
+// does not change with the libraries'.
 //
 //   node tools/pgo.mjs [--all | --abi N[,N...]] [--arch A] [--tls=T] [--strict]
 //                      [--seconds=N] [--no-suites] [--no-fetch]
@@ -325,6 +326,9 @@ export function mergeGroups(profdata, dir, out, extra = {}) {
   return Object.fromEntries(groups.map((g) => [g.name, g.file]));
 }
 
+// The training groups that run the bundled libraries' code.
+const LIBRARY_GROUPS = ['tls', 'http2', 'http3'];
+
 // ---- the cycle --------------------------------------------------------------
 
 function flag(argv, name, fallback = null) {
@@ -418,11 +422,12 @@ async function main(argv) {
     const optimise = (abi, profile, tls) => {
       run(process.execPath, [build, '--abi', String(abi), '--arch', arch, '--pgo=use', `--pgo-profile=${profile}`, `--out-dir=${optDir}`, `--tls=${tls}`, ...(libraryProfile ? [`--pgo-library-profile=${libraryProfile}`] : [])]);
     };
-    // The library's profile builds belong to this cycle and go with it, so a
-    // cached build/boringssl holds the plain library only.
+    // The libraries' profile builds belong to this cycle and go with it, so a
+    // cached build/boringssl or build/ngtcp2 holds the plain library only.
     const dropLibraries = () => {
-      const dir = join(buildDir, 'boringssl');
-      for (const f of existsSync(dir) ? readdirSync(dir) : []) if (/-pgo-(generate|use)$/.test(f)) rmSync(join(dir, f), { recursive: true, force: true });
+      for (const dir of [join(buildDir, 'boringssl'), join(buildDir, 'ngtcp2')]) {
+        for (const f of existsSync(dir) ? readdirSync(dir) : []) if (/-pgo-(generate|use)$/.test(f)) rmSync(join(dir, f), { recursive: true, force: true });
+      }
     };
     // Smoke under a node that can load it, then let it replace the plain binary.
     const accept = (abi, tls) => {
@@ -518,29 +523,29 @@ async function main(argv) {
         }
       }
 
-      // The library's own profile: any one trained ABI will do (the library
-      // is the same code under all of them), the running one first.
+      // The libraries' own profile: any one trained ABI will do (they are the
+      // same code under all of them), the running one first.
       // Only for an architecture that could be trained: a library profile of
       // another architecture is not used.
       if (variants.includes('boringssl') && boringSslLto() && profiles.size > 0) {
         const abi = [...profiles.keys()].sort((a, b) => (b === hostAbi) - (a === hostAbi))[0];
         const node = nodes.get(abi);
         try {
-          console.log(`pgo: bundled TLS library (${arch}): instrumented build, TLS and HTTP/2 training under ${node}`);
+          console.log(`pgo: bundled libraries (${arch}): instrumented build, TLS, HTTP/2 and HTTP/3 training under ${node}`);
           const dir = join(profDir, `${arch}-boringssl`);
           mkdirSync(dir, { recursive: true });
           const binary = instrument(abi, arch, 'boringssl', ['--pgo-library']);
-          run(node, [join(root, 'tools', 'pgo-train.mjs'), `--seconds=${seconds}`, '--only=tls,http2'], {
+          run(node, [join(root, 'tools', 'pgo-train.mjs'), `--seconds=${seconds}`, `--only=${LIBRARY_GROUPS.join()}`], {
             env: { ...process.env, MORO_ENGINE_BINARY: binary, MORO_PGO_PROFILE_DIR: dir },
           });
-          const raws = ['tls', 'http2'].flatMap((g) => (existsSync(join(dir, g)) ? readdirSync(join(dir, g)).filter((f) => f.endsWith('.profraw')).map((f) => join(dir, g, f)) : []));
+          const raws = LIBRARY_GROUPS.flatMap((g) => (existsSync(join(dir, g)) ? readdirSync(join(dir, g)).filter((f) => f.endsWith('.profraw')).map((f) => join(dir, g, f)) : []));
           if (raws.length === 0) throw new Error('the training wrote no profile');
           libraryProfile = join(profDir, `moro-${arch}-boringssl.profdata`);
           run(profdata, ['merge', '-o', libraryProfile, ...raws]);
           rmSync(dir, { recursive: true, force: true });
         } catch (err) {
           libraryProfile = null;
-          problem(`bundled TLS library: ${err.message} - it is built without a profile`);
+          problem(`bundled libraries: ${err.message} - they are built without a profile`);
         }
       }
 

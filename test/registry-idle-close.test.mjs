@@ -11,6 +11,7 @@ import { test } from 'node:test';
 import assert from 'node:assert';
 import net from 'node:net';
 import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import engine from '../packages/engine/index.mjs';
 
 const CRLF = '\r\n';
@@ -205,4 +206,67 @@ test('a serve() that throws creates no server', () => {
     assert.throws(() => engine.serve(callbacks, options), (e) => e === boom);
   }
   assert.strictEqual(ok(), before + 1, 'no id was used up by the calls that threw');
+});
+
+test('close() says when the server is gone: once, later, and with its port free', async () => {
+  const told = [];
+  const closed = (id, name) => new Promise((resolve) => engine.close(id, (...args) => (told.push([name, args.length]), resolve())));
+  const start = (port = 0) => {
+    const id = engine.serve({
+      onRequest: (r, m, path) => path !== '/never' && engine.respond(r, 200, null, 'ok'),
+      onAborted() {},
+    });
+    return { id, port: engine.listen(id, '127.0.0.1', port) };
+  };
+  assert.equal(engine.probe().capabilities.closeCallback, true);
+  // With connections in every state: idle, answered, and one a handler holds.
+  let server = start();
+  const sockets = [];
+  for (const sent of ['', 'GET / HTTP/1.1\r\nHost: t\r\n\r\n', 'GET /never HTTP/1.1\r\nHost: t\r\n\r\n', 'GET / HTTP/1.1\r\nHo']) {
+    const s = net.connect(server.port, '127.0.0.1');
+    s.on('error', () => {});
+    await new Promise((resolve) => s.once('connect', resolve));
+    s.write(sent);
+    sockets.push(s);
+  }
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  for (let i = 0; i < 5; i++) {
+    const done = closed(server.id, 'first');
+    const again = closed(server.id, 'second');
+    assert.deepEqual(told, [], 'not from inside close()');
+    await Promise.all([done, again]);
+    assert.deepEqual(told.splice(0), [['first', 0], ['second', 0]]);
+    // The port can be had at once.
+    server = start(server.port);
+  }
+  await closed(server.id, 'last');
+  for (const s of sockets) s.destroy();
+  // One that never listened has nothing to wait for, and is told all the same.
+  const idle = engine.serve({ onRequest() {}, onAborted() {} });
+  told.length = 0;
+  const done = closed(idle, 'idle');
+  assert.deepEqual(told, []);
+  await done;
+  // So is whoever asks about one that is gone. And without a callback, or with
+  // something that is none, it is close() as before.
+  await closed(idle, 'gone');
+  engine.close(idle, 'not a function');
+  engine.close(start().id, undefined);
+  assert.deepEqual(told, [['idle', 0], ['gone', 0]]);
+});
+
+test('what a close() callback throws is reported, and ends nothing', () => {
+  const { status, stderr } = spawnSync(
+    process.execPath,
+    ['-e', `
+      const engine = require(${JSON.stringify(fileURLToPath(new URL('../packages/engine/index.js', import.meta.url)))});
+      const id = engine.serve({ onRequest() {}, onAborted() {} });
+      engine.listen(id, '127.0.0.1', 0);
+      engine.close(id, () => { throw new Error('from the callback'); });
+      engine.close(id, () => process.exitCode = 7);
+    `],
+    { encoding: 'utf8', timeout: 10000 }
+  );
+  assert.match(stderr, /from the callback/);
+  assert.equal(status, 7);
 });

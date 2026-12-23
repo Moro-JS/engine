@@ -472,6 +472,38 @@ describe('buffer budget: HTTP/2 request bodies', { skip }, () => {
     await waitFor(() => budget().held === 0, 'closed sessions are counted out');
   });
 
+  // Sixty kilobytes of head for a hundred bytes: a client can have the table
+  // entry it sent once named in every request, and never send their bodies.
+  it('the heads of requests that wait for their bodies are counted for what they decode to', async () => {
+    const server = serve(echoSize, { http2: true, memoryBudget: 64 * MiB });
+    const c = await connect(server.port);
+    try {
+      const frame = (type, flags, stream, payload = Buffer.alloc(0)) => {
+        const h = Buffer.alloc(9);
+        h.writeUIntBE(payload.length, 0, 3);
+        h[3] = type;
+        h[4] = flags;
+        h.writeUInt32BE(stream, 5);
+        return Buffer.concat([h, payload]);
+      };
+      const head = Buffer.concat([Buffer.from([0x83, 0x86, 0x84, 0x01, 9]), Buffer.from('localhost')]); // POST http / localhost
+      const long = 3900;
+      const entry = Buffer.concat([Buffer.from([0x40, 6]), Buffer.from('x-long'), Buffer.from([0x7f, ((long - 127) & 127) | 128, (long - 127) >> 7]), Buffer.alloc(long, 0x76)]);
+      c.socket.write(Buffer.concat([Buffer.from('PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n'), frame(4, 0, 0), frame(1, 5, 1, Buffer.concat([head, entry]))]));
+      await waitFor(() => c.received.length > 0, 'the connection is up');
+      const before = budget().held;
+      const streams = Array.from({ length: 40 }, (_, i) => 3 + 2 * i);
+      c.socket.write(Buffer.concat(streams.map((id) => frame(1, 4, id, Buffer.concat([head, Buffer.alloc(15, 0xbe)])))));
+      await waitFor(() => budget().held - before > 40 * 15 * long, 'the heads are counted', 600);
+      c.socket.write(Buffer.concat(streams.map((id) => frame(3, 0, id, Buffer.from([0, 0, 0, 8])))));
+      await waitFor(() => budget().held - before < 64 * KiB, 'and no longer once the client has given the requests up', 600);
+      assert.equal(c.closed, false);
+    } finally {
+      c.socket.destroy();
+      server.close();
+    }
+  });
+
   it('a session whose bodies do not fit is closed with GOAWAY; the ones that fit complete', async () => {
     const server = serve(echoSize, { http2: true });
     const sessions = [];

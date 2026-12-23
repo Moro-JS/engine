@@ -42,7 +42,7 @@ Please include, as far as you can:
 - a description of the flaw and its impact (crash, over-read, request
   desync/smuggling, DoS, memory disclosure, etc.),
 - a minimal reproduction — ideally a raw byte sequence or a fuzz corpus file
-  that can be dropped into `test/fuzz/corpus/{http,ws,http2,tls,pmd}` (see the
+  that can be dropped into `test/fuzz/corpus/{http,ws,http2,http3,qpack,tls,pmd}` (see the
   threat model's reviewer quick-start),
 - any suggested remediation.
 
@@ -69,15 +69,20 @@ touches untrusted network bytes:
 
 - HTTP/1.1 request parsing and framing (`src/http_parser.h`)
 - HTTP/2 framing, stream state, flow control and HPACK (`src/http2.h`)
+- HTTP/3 and QPACK (`src/http3.h`, `src/qpack.h`), and the QUIC endpoint around
+  ngtcp2: which datagrams reach which connection and on which thread, which
+  connections are accepted, tokens and stateless resets, how much is sent and
+  when (`src/quic.h`, `src/quic_group.h`, `src/udp_socket.h`)
 - WebSocket framing, masking, and UTF-8 handling (`src/websocket.h`,
   `src/sha1.h`)
 - The TCP/connection engine and its lifecycle/timeout handling (`src/server.h`)
 - **In-process TLS termination** — the engine's handshake/record pump around
   the TLS library, ALPN, mutual TLS, and session/ticket resumption (`src/tls.h`)
-- **The bundled TLS library's supply chain** — which BoringSSL snapshot the
-  published binaries carry, how it is fetched, verified and built, and how
-  quickly a newer one is released (`tools/boringssl.mjs`,
-  `.github/workflows/boringssl-roll.yml`; see "The bundled TLS library" below)
+- **The bundled libraries' supply chain** — which BoringSSL snapshot and which
+  ngtcp2 release the published binaries carry, how they are fetched, verified
+  and built, and how quickly a newer one is released (`tools/boringssl.mjs`,
+  `tools/ngtcp2.mjs`, `.github/workflows/boringssl-roll.yml` and
+  `ngtcp2-roll.yml`; see "The bundled TLS library" below)
 - **WebSocket permessage-deflate** (RFC 7692) — the inflate/deflate framing and
   the zip-bomb output cap (`src/ws_deflate.h`)
 - The V8 boundary — request/response and WebSocket bindings (`src/binding.cpp`)
@@ -99,13 +104,20 @@ touches untrusted network bytes:
 - **A flaw in BoringSSL itself.** Report it upstream
   ([BoringSSL's process](https://boringssl.googlesource.com/boringssl/+/HEAD/SECURITY.md)).
   Do tell us as well, privately: the published binaries carry a copy, and a
-  release with the fixed snapshot is ours to make.
+  release with the fixed snapshot is ours to make. The same goes for a flaw in
+  ngtcp2 itself
+  ([its process](https://github.com/ngtcp2/ngtcp2/security/policy)).
 - **Third-party dependencies** pulled in by your app.
 - **Denial of service that the framework/operator is expected to bound** (e.g.
   application-level rate limiting, per-tenant quotas). The engine provides the
   parsing/DoS primitives documented in the threat model, not a full rate limiter.
 
 ## The bundled TLS library
+
+(And, since 1.4.0, the bundled QUIC library: ngtcp2, in the same binary, pinned
+in `tools/ngtcp2.json`, followed by `ngtcp2-roll.yml`, and refused by the
+release script when it is more than 60 days old and there is a newer release.
+What follows holds for it with those names.)
 
 From 1.1.20 the default binary on every platform carries
 [BoringSSL](https://boringssl.googlesource.com/boringssl); a second binary

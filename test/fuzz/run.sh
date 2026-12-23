@@ -11,6 +11,9 @@
 #   sh test/fuzz/run.sh http     # HTTP/1.1 parser
 #   sh test/fuzz/run.sh httpdiff # HTTP/1.1 parser, its three parse paths against each other
 #   sh test/fuzz/run.sh ws       # WebSocket parser
+#   sh test/fuzz/run.sh http2    # HTTP/2 session and HPACK
+#   sh test/fuzz/run.sh http3    # HTTP/3 session, over the unit tests' transport
+#   sh test/fuzz/run.sh qpack    # QPACK decoder, whole against byte by byte
 #   sh test/fuzz/run.sh tls      # TLS transform (needs OpenSSL dev headers:
 #                                #   apt install libssl-dev / brew install openssl)
 #   sh test/fuzz/run.sh pmd      # permessage-deflate inflate path (needs zlib: -lz)
@@ -89,6 +92,14 @@ if [ "$TARGET" = all ] || [ "$TARGET" = http2 ]; then
   run_target http2 fuzz_http2.cc
   ran=1
 fi
+if [ "$TARGET" = all ] || [ "$TARGET" = http3 ]; then
+  run_target http3 fuzz_http3.cc
+  ran=1
+fi
+if [ "$TARGET" = all ] || [ "$TARGET" = qpack ]; then
+  run_target qpack fuzz_qpack.cc
+  ran=1
+fi
 if [ "$TARGET" = all ] || [ "$TARGET" = tls ]; then
   # Homebrew OpenSSL on macOS (system LibreSSL ships no headers); plain
   # -lssl -lcrypto on Linux.
@@ -110,7 +121,7 @@ if [ "$TARGET" = all ] || [ "$TARGET" = uring ]; then
 fi
 
 if [ "$ran" = 0 ]; then
-  echo "unknown fuzz target: $TARGET (expected http|httpdiff|ws|http2|tls|pmd|uring|all)" >&2
+  echo "unknown fuzz target: $TARGET (expected http|httpdiff|ws|http2|http3|qpack|tls|pmd|uring|all)" >&2
   exit 2
 fi
 

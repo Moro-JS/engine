@@ -443,7 +443,8 @@ function warnIfBundledTlsIsOld(binding) {
 let serversCreated = 0;
 const handedOut = new Set();
 
-function serveOnOpenSslInstead(error, self, argsFor) {
+function serveOnOpenSslInstead(error, self, argsFor, http3) {
+  if (http3) return undefined; // the other binary has no HTTP/3, whatever else it would accept
   if (!loaded.tls || loaded.tls.reason !== 'default') return undefined; // chosen by name, or not BoringSSL
   if (serversCreated > 0 || handedOut.size > 0) {
     error.message += ` [TLS library: the bundled BoringSSL. If node's OpenSSL accepts this configuration, MORO_ENGINE_TLS=openssl selects it.]`;
@@ -615,7 +616,7 @@ function serve(callbacks, options) {
   try {
     serverId = binding.serve.apply(this, argsFor(binding));
   } catch (error) {
-    serverId = tls ? serveOnOpenSslInstead(error, this, argsFor) : undefined;
+    serverId = tls ? serveOnOpenSslInstead(error, this, argsFor, Boolean(options.http3)) : undefined;
     if (serverId === undefined) throw error;
   }
   serversCreated++;

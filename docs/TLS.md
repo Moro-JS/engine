@@ -97,6 +97,7 @@ Everything in `ServeOptions.ssl` works on both. The differences:
 | TLS 1.3 suites (`ssl.ciphersuites`) | `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256`. Naming any other throws from `serve()`. | whatever that OpenSSL has (adds the CCM suites) |
 | TLS ≤ 1.2 ciphers (`ssl.ciphers`) | ECDHE and RSA key exchange with AES-GCM, ChaCha20-Poly1305 and the legacy AES-CBC suites. No DHE, CCM, ARIA or Camellia. | whatever that OpenSSL has, except DHE: the engine sets no DH parameters, so a DHE suite is never chosen and a list of DHE suites alone fails every TLS 1.2 handshake |
 | FIPS mode, OpenSSL providers and engines, `openssl.cnf`, a distribution's crypto policy | not consulted | honoured |
+| HTTP/3 (`http3`, 1.4.0) | yes: QUIC needs a TLS library with an interface for it | no: `probe().capabilities.http3` is false and `serve({ http3 })` throws |
 | Session tickets (TLS 1.3) | sent with the first response (one packet instead of two) | sent right after the handshake |
 | Resumption across servers sharing `ssl.ticketKeys` | between servers on the same library and with the same policy (below) | between servers on the same library and with the same policy (below) |
 | Security fixes arrive with | an engine release | a Node.js release |
@@ -171,6 +172,13 @@ For someone running the engine this comes to one habit, the same one Node.js
 asks for: update. `npm update @morojs/engine` picks up the newest snapshot;
 Dependabot and Renovate propose each release by themselves.
 
+The same binary carries ngtcp2, the QUIC transport under HTTP/3 (1.4.0), and it
+is kept current the same way: `tools/ngtcp2.json` is the pin,
+`.github/workflows/ngtcp2-roll.yml` runs the gate against each new release, and
+`tools/release.mjs` refuses a release when the pinned one is more than 60 days
+old and there is a newer one (`node tools/ngtcp2.mjs check`). ngtcp2 publishes
+advisories; a fix for one of those does not wait for the 60 days.
+
 ## Building
 
 `node tools/build.mjs` builds both binaries. The BoringSSL one needs `git` and
@@ -187,5 +195,6 @@ OpenSSL symbols of the same names that `node` exports.
 
 The engine's source is MIT. A BoringSSL binary also contains BoringSSL, which
 is licensed separately (Apache-2.0, with parts under ISC, MIT and
-OpenSSL-era licences); its licence text ships beside the binaries in every
-platform package as `LICENSE-BORINGSSL`.
+OpenSSL-era licences), and ngtcp2 (MIT); their licence texts ship beside the
+binaries in every platform package as `LICENSE-BORINGSSL` and
+`LICENSE-NGTCP2`.

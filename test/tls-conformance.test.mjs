@@ -877,6 +877,49 @@ describe('closing a TLS connection', { skip }, () => {
     );
   });
 
+  it('a server closed in the tick of a reply says close_notify behind it', T, async () => {
+    // The reply is out and not yet off the server's books: with a request
+    // pipelined behind it, that happens on a later turn of the loop. TLS 1.2,
+    // where a record says what it is, through a proxy that notes them.
+    const net = await import('node:net');
+    for (const pipelined of [false, true]) {
+      let sid;
+      sid = engine.serve(
+        {
+          onRequest(reqId, _m, path) {
+            if (path !== '/a') return void engine.respond(reqId, 200, null, path);
+            setTimeout(() => {
+              engine.respond(reqId, 200, null, 'a');
+              engine.close(sid);
+            }, 20);
+          },
+          onAborted() {},
+        },
+        { ssl: sslFileOptions() }
+      );
+      const port = engine.listen(sid, '127.0.0.1', 0);
+      const sent = [];
+      const proxy = net.createServer((client) => {
+        const up = net.connect(port, '127.0.0.1');
+        client.on('error', () => {}).pipe(up);
+        up.on('error', () => {}).on('data', (d) => sent.push(d)).pipe(client);
+      });
+      await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+      try {
+        const client = await openRawTls(proxy.address().port, { tls: { maxVersion: 'TLSv1.2' } });
+        client.send(GET('/a') + (pipelined ? GET('/b') : ''));
+        await client.waitClose();
+        const wire = Buffer.concat(sent);
+        const types = [];
+        for (let at = 0; at + 5 <= wire.length; at += 5 + wire.readUInt16BE(at + 3)) types.push(wire[at]);
+        assert.ok(types.includes(0x17), 'the reply was sent');
+        assert.equal(types.at(-1), 0x15, `the last record is the alert (pipelined: ${pipelined}): ${types.map((t) => t.toString(16))}`);
+      } finally {
+        proxy.close();
+      }
+    }
+  });
+
   it('the peer\'s own close ends the wait at once', T, async () => {
     await withTlsServer(ok, sslFileOptions(), async (server) => {
       const t0 = Date.now();

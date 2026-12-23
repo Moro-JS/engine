@@ -35,6 +35,8 @@ struct ResponseTemplate {
   // first time the template answers an HTTP/2 request. The engine's encoder
   // keeps no per-connection state, so one block serves every connection.
   mutable std::string h2Block;
+  // ...and as an HTTP/3 field section (QPACK), in the same way.
+  mutable std::string h3Block;
   // The HTTP/1 head up to and including "Content-Length: " - status line,
   // Date, the header block - as it is on the wire for a response that has a
   // body length: rebuilt when the server's Date cache ticks (`headAt` is the

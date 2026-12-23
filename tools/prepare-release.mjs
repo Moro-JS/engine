@@ -10,8 +10,9 @@
 //      the hand-maintained version strings (meta + every platform package) can
 //      never drift.
 //
-//   3. Puts BoringSSL's licence beside the binaries that carry it
-//      (LICENSE-BORINGSSL, from the pinned source tree, commit-verified).
+//   3. Puts the licences of BoringSSL and ngtcp2 beside the binaries that
+//      carry them (LICENSE-BORINGSSL, LICENSE-NGTCP2, from the pinned source
+//      trees, commit-verified).
 //
 // Binary naming: moro_engine_<platform>_<arch>[_<libc>]_<abi>[_boringssl].node
 // Package dirs:  engine-<platform>-<arch>[-<libc>]  (so <platform>_<arch>[_<libc>]
@@ -35,7 +36,8 @@ import {
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { TARGETS } from './build.mjs';
-import { fetchSource, readPin } from './boringssl.mjs';
+import * as boringssl from './boringssl.mjs';
+import * as ngtcp2 from './ngtcp2.mjs';
 import { parseVersion } from './version.mjs';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -74,15 +76,22 @@ const binaries = existsSync(buildDir)
 
 const problems = [];
 
-// The BoringSSL binaries are a redistribution of BoringSSL: its licence text
-// travels with them. Taken from the exact tree the binaries were built from.
-let boringLicense = null;
+// The BoringSSL binaries are a redistribution of BoringSSL and of ngtcp2: the
+// licence texts travel with them. Taken from the exact trees the binaries were
+// built from.
+const bundled = [];
 if (binaries.some((b) => b.endsWith('_boringssl.node'))) {
-  const pin = readPin();
-  boringLicense = { path: join(fetchSource(pin), 'LICENSE'), tag: pin.tag };
-  if (!existsSync(boringLicense.path)) {
-    console.error(`BoringSSL ${pin.tag} has no LICENSE file at ${boringLicense.path}`);
-    process.exit(1);
+  for (const [name, library, file, as] of [
+    ['BoringSSL', boringssl, 'LICENSE', 'LICENSE-BORINGSSL'],
+    ['ngtcp2', ngtcp2, 'COPYING', 'LICENSE-NGTCP2'],
+  ]) {
+    const pin = library.readPin();
+    const path = join(library.fetchSource(pin), file);
+    if (!existsSync(path)) {
+      console.error(`${name} ${pin.tag} has no ${file} file at ${path}`);
+      process.exit(1);
+    }
+    bundled.push({ path, as });
   }
 }
 
@@ -102,8 +111,8 @@ for (const dir of platformDirs) {
   if (existsSync(licenseSrc)) {
     copyFileSync(licenseSrc, join(destDir, 'LICENSE'));
   }
-  if (boringLicense && matches.some((b) => b.endsWith('_boringssl.node'))) {
-    copyFileSync(boringLicense.path, join(destDir, 'LICENSE-BORINGSSL'));
+  if (matches.some((b) => b.endsWith('_boringssl.node'))) {
+    for (const { path, as } of bundled) copyFileSync(path, join(destDir, as));
   }
   console.log(`${dir}: version ${version}, ${matches.length} binaries`);
   if (check) {
@@ -112,8 +121,8 @@ for (const dir of platformDirs) {
         if (!matches.includes(name)) problems.push(`${dir}: ${name} is missing`);
       }
     }
-    if (boringLicense && !existsSync(join(destDir, 'LICENSE-BORINGSSL'))) {
-      problems.push(`${dir}: LICENSE-BORINGSSL is missing`);
+    for (const { as } of bundled) {
+      if (!existsSync(join(destDir, as))) problems.push(`${dir}: ${as} is missing`);
     }
   }
 }

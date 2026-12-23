@@ -79,8 +79,8 @@ jobs:
       artifact_prefix: gate-
 
   # ── Build every published binary flavor + its checksum manifest ─────────────
-  # Two binaries per ABI: BoringSSL inside (tools/boringssl.mjs, pinned), and
-  # linked to node's OpenSSL.
+  # Two binaries per ABI: BoringSSL and ngtcp2 inside (tools/boringssl.mjs,
+  # tools/ngtcp2.mjs, both pinned), and linked to node's OpenSSL.
   darwin:
     needs: [ref-check]
     # Node 25/26's V8 headers use braced-init template args (P2308) that need

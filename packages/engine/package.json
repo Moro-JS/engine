@@ -50,6 +50,8 @@
     "morojs",
     "http",
     "http2",
+    "http3",
+    "quic",
     "websocket",
     "tls",
     "server",

@@ -34,6 +34,9 @@
 #include <openssl/pem.h>
 #include <openssl/rand.h>
 #include <openssl/x509.h>
+#if defined(MORO_HTTP3)
+#include <ngtcp2/ngtcp2_crypto_boringssl.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -102,6 +105,7 @@ struct SslConfig {
   bool requestCert = false;         // ask the client for a certificate
   bool rejectUnauthorized = true;   // fail the handshake when it doesn't verify
   bool alpnH2 = false;              // offer "h2" in ALPN (set once HTTP/2 lands)
+  bool quic = false;                // for QUIC (HTTP/3): TLS 1.3 without a record layer, ALPN "h3" and nothing else
 
   bool enabled() const { return !(keyPem.empty() && keyFile.empty()) ||
                                 !(certPem.empty() && certFile.empty()); }
@@ -155,6 +159,7 @@ class TlsContext {
       passphrase_ = std::move(other.passphrase_);
       ticketKeys_ = std::move(other.ticketKeys_);
       alpnH2_ = other.alpnH2_;
+      quic_ = other.quic_;
       other.ctx_ = nullptr;
       // The SSL_CTX callbacks captured the moved-from object: the passwd cb's
       // userdata is our passphrase_ string, the ALPN select cb's arg is
@@ -187,6 +192,7 @@ class TlsContext {
     if (!ctx_) return sslError("SSL_CTX_new");
     passphrase_ = cfg.passphrase;
     alpnH2_ = cfg.alpnH2;
+    quic_ = cfg.quic;
 
     // (The session-ID context is set at the end, from the finished policy:
     // see setSessionContext.)
@@ -338,8 +344,18 @@ class TlsContext {
     }
 
     // ALPN: prefer h2 when enabled, else http/1.1. A client offering neither
-    // proceeds without ALPN and is served HTTP/1.1.
+    // proceeds without ALPN and is served HTTP/1.1. (QUIC: h3 or nothing.)
     SSL_CTX_set_alpn_select_cb(ctx_, alpnSelectCb, this);
+
+    if (quic_) {
+#if defined(MORO_HTTP3)
+      // TLS 1.3 only, with its messages carried by QUIC (RFC 9001). The rest
+      // of the policy above holds for it as it does for TCP.
+      if (ngtcp2_crypto_boringssl_configure_server_context(ctx_) != 0) return sslError("configuring TLS for QUIC");
+#else
+      return "this binary has no QUIC";
+#endif
+    }
 
     return setSessionContext(cfg);
   }
@@ -419,6 +435,18 @@ class TlsContext {
                           unsigned char* outlen, const unsigned char* in,
                           unsigned int inlen, void* arg) {
     TlsContext* self = static_cast<TlsContext*>(arg);
+    if (self->quic_) {
+      // There is nothing to fall back to: without "h3" the connection ends
+      // with no_application_protocol (RFC 9001 8.1).
+      for (unsigned int i = 0; i < inlen; i += 1u + in[i]) {
+        if (in[i] == 2 && i + 2 < inlen && in[i + 1] == 'h' && in[i + 2] == '3') {
+          *out = in + i + 1;
+          *outlen = 2;
+          return SSL_TLSEXT_ERR_OK;
+        }
+      }
+      return SSL_TLSEXT_ERR_ALERT_FATAL;
+    }
     // Server preference list, RFC 7301 wire format (len-prefixed).
     static const unsigned char kH2Http11[] = {2, 'h', '2', 8, 'h', 't', 't', 'p',
                                               '/', '1', '.', '1'};
@@ -805,6 +833,7 @@ class TlsContext {
   std::string passphrase_;
   std::string ticketKeys_;  // 48 bytes (name|hmac|aes) when configured, else empty
   bool alpnH2_ = false;
+  bool quic_ = false;
 };
 
 // Per-connection TLS transform. Pure: consumes/produces byte buffers, never

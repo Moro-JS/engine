@@ -33,6 +33,12 @@ knowledge), the engine's own implementation.
   lets a prepared response's header block be built once and replayed on every
   connection. h2spec 146/146 over TLS. Still to come there: WebSocket over
   HTTP/2 (RFC 8441), RFC 9218 priorities.
+- **HTTP/3** — shipped in 1.4.0 (serve option `http3`): HTTP/3 and QPACK are
+  the engine's own (`src/http3.h`, `src/qpack.h`), the QUIC under them is
+  ngtcp2, linked at a pinned commit like BoringSSL and followed by a scheduled
+  workflow of its own. h3spec 85/85. RFC 9218 priorities are followed. Still to
+  come there: WebSocket over HTTP/3 (RFC 9220), and handing a connection
+  between the processes of a cluster. 0-RTT is left out on purpose.
 - **BoringSSL** — shipped in 1.1.20 as the default TLS library, as first
   planned for M3 (below), but linked from a pinned upstream snapshot rather
   than vendored, and with the binary on node's OpenSSL kept beside it

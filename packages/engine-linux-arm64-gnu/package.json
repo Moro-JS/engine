@@ -22,7 +22,8 @@
   },
   "files": [
     "*.node",
-    "LICENSE-BORINGSSL"
+    "LICENSE-BORINGSSL",
+    "LICENSE-NGTCP2"
   ],
   "publishConfig": {
     "access": "public",

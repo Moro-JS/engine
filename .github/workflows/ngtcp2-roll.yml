@@ -1,0 +1,146 @@
+name: ngtcp2-roll
+
+# Keeps the bundled QUIC library current without anyone having to remember.
+#
+# The binaries that carry BoringSSL carry ngtcp2 as well, for HTTP/3
+# (tools/ngtcp2.mjs). Whatever upstream fixes reaches the servers running those
+# binaries only through a release from here. This workflow finds and proves the
+# new release, as boringssl-roll.yml does for BoringSSL; it commits, tags and
+# publishes nothing:
+#
+#   plan     once a week: has upstream made a release newer than the pin?
+#   verify   the WHOLE ci.yml gate, on every platform, built against that tag -
+#            before anything is committed.
+#   ready    verify is green: an issue says the tag passed and how to roll it.
+#   report   anything red opens (or updates) an issue.
+#
+# Upstream makes a release about once a month. A verified one is rolled by hand:
+# `npm run ngtcp2:roll`, build, `npm test`, commit tools/ngtcp2.json. It
+# then goes out with the next release - or in a patch release of its own when
+# a fix cannot wait - through tools/release.mjs and release.yml like any other
+# release (tools/release.mjs refuses a release on a pin that has gone stale,
+# so this cannot be forgotten).
+#
+# Run it by hand (workflow_dispatch) to check now instead of on Tuesday. It
+# needs nothing from the repository settings: it reads the repository and
+# writes issues.
+on:
+  schedule:
+    - cron: '23 7 * * 2' # Tuesdays 07:23 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One roll at a time; a second trigger waits for the first to finish.
+concurrency:
+  group: ngtcp2-roll
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.roll.outputs.changed }}
+      from: ${{ steps.roll.outputs.from }}
+      to: ${{ steps.roll.outputs.to }}
+      commit: ${{ steps.roll.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+      # Reads upstream's tags; changes nothing. Outputs: changed, from, to, commit.
+      - name: Is there a newer ngtcp2?
+        id: roll
+        run: node tools/ngtcp2.mjs roll --dry-run
+
+  verify:
+    needs: [plan]
+    if: needs.plan.outputs.changed == 'true'
+    uses: ./.github/workflows/ci.yml
+    with:
+      ngtcp2_pin: ${{ needs.plan.outputs.to }}@${{ needs.plan.outputs.commit }}
+
+  # Nothing red: say what is ready, and close what this run settles. The issue
+  # of a tag that passed the gate stays open until the pin is that tag.
+  ready:
+    needs: [plan, verify]
+    if: >-
+      always() && needs.plan.result == 'success' &&
+      (needs.plan.outputs.changed != 'true' || needs.verify.result == 'success')
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CHANGED: ${{ needs.plan.outputs.changed }}
+      ROLL_FROM: ${{ needs.plan.outputs.from }}
+      ROLL_TO: ${{ needs.plan.outputs.to }}
+      ROLL_COMMIT: ${{ needs.plan.outputs.commit }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Open, keep or close the issues
+        run: |
+          set -eu
+          READY="passed the gate and is ready to roll"
+          FAILED="did not go through"
+          # The open issues of this workflow, as "<number><TAB><title>".
+          open() {
+            gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 100 --search "ngtcp2 in:title" \
+              --json number,title --jq '.[] | "\(.number)\t\(.title)"'
+          }
+          # Close every open "ngtcp2 ..." issue whose title ends with $1,
+          # except the one titled $2. $3 is the closing comment.
+          close() {
+            open | while IFS="$(printf '\t')" read -r number title; do
+              case "$title" in "ngtcp2 "*"$1") ;; *) continue ;; esac
+              [ "$title" = "$2" ] && continue
+              gh issue close "$number" --repo "$GITHUB_REPOSITORY" --comment "$3"
+            done
+          }
+
+          if [ "$CHANGED" != "true" ]; then
+            # The pin is upstream's newest release: nothing is waiting any more.
+            close "$READY" "" "The pinned ngtcp2 is upstream's newest release now. Run: $RUN_URL"
+            close "$FAILED" "" "The pinned ngtcp2 is upstream's newest release now. Run: $RUN_URL"
+            exit 0
+          fi
+
+          close "roll to $ROLL_TO $FAILED" "" "ngtcp2 $ROLL_TO passed the whole gate in a later run: $RUN_URL"
+          close "roll $FAILED" "" "A later run went through: $RUN_URL"
+
+          title="ngtcp2 $ROLL_TO $READY"
+          close "$READY" "$title" "Upstream has moved on: ngtcp2 $ROLL_TO passed the gate. Run: $RUN_URL"
+          echo "ngtcp2 $ROLL_TO passed the gate. Nothing was committed or published." >> "$GITHUB_STEP_SUMMARY"
+          if open | cut -f2- | grep -qxF "$title"; then
+            exit 0 # already said, by an earlier week's run
+          fi
+          gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "ngtcp2 $ROLL_TO ($ROLL_COMMIT) passed the whole CI gate on every platform, in place of the pinned $ROLL_FROM. Nothing was committed or published. Run: $RUN_URL
+
+          To roll it: \`npm run ngtcp2:roll\`, build, \`npm test\`, commit \`tools/ngtcp2.json\`. It goes out with the next release, or in a patch release of its own when a fix cannot wait.
+
+          This issue closes by itself once the pin is upstream's newest release."
+
+  report:
+    needs: [plan, verify]
+    if: always() && (needs.plan.result == 'failure' || needs.verify.result == 'failure')
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ROLL_TO: ${{ needs.plan.outputs.to }}
+      RESULTS: plan=${{ needs.plan.result }} verify=${{ needs.verify.result }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Open or update the issue
+        run: |
+          title="ngtcp2 roll${ROLL_TO:+ to $ROLL_TO} did not go through"
+          body="The ngtcp2 check did not pass ($RESULTS): the newer release is not ready to roll. The published binaries stay on the pinned one until this is resolved. Run: $RUN_URL"
+          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          fi

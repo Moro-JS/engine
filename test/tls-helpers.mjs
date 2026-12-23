@@ -203,6 +203,61 @@ class Tls13RecordWriter {
   }
 }
 
+/**
+ * What the server sends on such a connection, taken apart: feed() is given
+ * bytes as they come off the socket and returns the application data in
+ * them. The client read some records before it was taken over (session
+ * tickets), so the first one here is found by trying the next few numbers.
+ */
+class Tls13RecordReader {
+  constructor(secret) {
+    this.key = hkdfExpandLabel(secret, 'key', 16);
+    this.iv = hkdfExpandLabel(secret, 'iv', 12);
+    this.seq = null;
+    this.rest = Buffer.alloc(0);
+  }
+  open(header, body, number) {
+    const nonce = Buffer.from(this.iv);
+    const seq = Buffer.alloc(12);
+    seq.writeBigUInt64BE(number, 4);
+    for (let i = 0; i < 12; i++) nonce[i] ^= seq[i];
+    const decipher = crypto.createDecipheriv('aes-128-gcm', this.key, nonce);
+    decipher.setAAD(header);
+    decipher.setAuthTag(body.subarray(body.length - 16));
+    return Buffer.concat([decipher.update(body.subarray(0, body.length - 16)), decipher.final()]);
+  }
+  feed(bytes) {
+    this.rest = Buffer.concat([this.rest, bytes]);
+    const out = [];
+    let at = 0;
+    while (at + 5 <= this.rest.length) {
+      const end = at + 5 + this.rest.readUInt16BE(at + 3);
+      if (end > this.rest.length) break;
+      const header = this.rest.subarray(at, at + 5);
+      const body = this.rest.subarray(at + 5, end);
+      let inner = null;
+      if (this.seq === null) {
+        for (let n = 0n; n < 16n && inner === null; n++) {
+          try {
+            inner = this.open(header, body, n);
+            this.seq = n;
+          } catch {
+            // not this number
+          }
+        }
+      } else {
+        inner = this.open(header, body, this.seq);
+      }
+      if (inner === null) throw new Error('a record of the server does not open');
+      this.seq++;
+      if (inner[inner.length - 1] === 0x17) out.push(inner.subarray(0, inner.length - 1));
+      at = end;
+    }
+    this.rest = this.rest.subarray(at);
+    return Buffer.concat(out);
+  }
+}
+
 /** The same for TLS 1.2 with ECDHE-ECDSA-AES128-GCM-SHA256. */
 class Tls12RecordWriter {
   constructor(key, iv) {
@@ -227,9 +282,9 @@ class Tls12RecordWriter {
 
 /**
  * Handshake with node:tls, then hand the test the TCP socket and a record
- * writer keyed for what the client sends next. `version`: 'TLSv1.3' or
- * 'TLSv1.2'. The socket is paused: nothing the server sends is read until
- * the test resumes it.
+ * writer keyed for what the client sends next, and on TLS 1.3 a reader for
+ * what the server does. `version`: 'TLSv1.3' or 'TLSv1.2'. The socket is
+ * paused: nothing the server sends is read until the test resumes it.
  */
 export async function openTakenOverTls(port, version = 'TLSv1.3') {
   const tls13 = version === 'TLSv1.3';
@@ -242,7 +297,13 @@ export async function openTakenOverTls(port, version = 'TLSv1.3') {
   raw.pause();
   raw.removeAllListeners('error');
   raw.on('error', () => {});
-  if (tls13) return { raw, writer: new Tls13RecordWriter(secrets.CLIENT_TRAFFIC_SECRET_0.secret) };
+  if (tls13) {
+    return {
+      raw,
+      writer: new Tls13RecordWriter(secrets.CLIENT_TRAFFIC_SECRET_0.secret),
+      reader: new Tls13RecordReader(secrets.SERVER_TRAFFIC_SECRET_0.secret),
+    };
+  }
   // RFC 5246 6.3: key_block = PRF(master_secret, "key expansion", server_random + client_random);
   // for an AEAD suite it is the two write keys, then the two implicit IVs.
   const { random: clientRandom, secret: master } = secrets.CLIENT_RANDOM;

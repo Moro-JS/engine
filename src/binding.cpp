@@ -108,8 +108,13 @@ struct JsServer {
   // dispatchesFromDeepStack). Set by serve().
   uintptr_t deepDispatchBelow = 0;
   // When the cleanup hook is waiting for this server to finish closing, it
-  // points here so freeJsServer can report completion.
+  // points here so freeJsServer can report completion. (So does close(), for as
+  // long as it is on the stack.)
   bool* closedFlag = nullptr;
+  // What close() was given to call when the server is gone; and whether close()
+  // is on the stack, for a server that has nothing to wait for.
+  std::vector<Global<Function>> onClosed;
+  bool closeOnStack = false;
   // Interned per-path JS strings: real apps route a BOUNDED set of paths, so
   // the per-request String::NewFromUtf8 (allocation + GC pressure) is paid
   // once per unique path instead of once per request. Bounded: only paths
@@ -181,19 +186,36 @@ static void cleanupJsServer(void* arg);
 // ring first; then the ring's poll/prepare handles and mappings go.
 static void cleanupUringLoop(void*) { Server::UringLoop::shutdownForThread(); }
 static void cleanupEpollLoop(void*) { Server::EpollLoop::shutdownForThread(); }
+// process.exit() from inside a handler does not come back to the loop, and
+// the responses given before that handler ran may be held for the batch it is
+// part of (EpollLoop, "Batches"): they go now. (An AtExit hook and not a
+// cleanup hook: process.exit() on the main thread runs only these.)
+static void flushEpollLoop(void*) { Server::EpollLoop::flushForThread(); }
+#endif
+#if defined(MORO_HTTP3)
+// The same for HTTP/3, on every platform and whether or not a handler is
+// running: what has been answered goes out, and the clients are told that the
+// server is gone. Nobody else would tell them.
+static void leaveQuic(void*) {
+  for (auto& [id, js] : threadState().servers) {
+    if (js->server != nullptr) js->server->leaveQuic();
+  }
+}
 #endif
 
 // Invoked by Server once it is fully closed and self-deleted. Releases the
 // per-server JS state (the Global<> destructors Reset the handles, unpinning
 // the callbacks/context for GC) and drops the registry entry - no leak across
 // serve()/close() cycles. Must NOT touch js->server (already deleted).
+static void tellClosed(JsServer* js);
 static void freeJsServer(void* user) {
   JsServer* js = static_cast<JsServer*>(user);
+  threadState().servers.erase(js->id);
   // A normal close() no longer needs the teardown hook; removing a hook that
   // is currently running (the teardown path) is a no-op in Node.
   node::RemoveEnvironmentCleanupHook(js->isolate, cleanupJsServer, js);
+  tellClosed(js);  // (nothing of the server is found by anybody any more)
   if (js->closedFlag) *js->closedFlag = true;
-  threadState().servers.erase(js->id);
   delete js;
 }
 
@@ -214,9 +236,10 @@ static void cleanupJsServer(void* arg) {
   uv_loop_t* loop = srv->loop();
   bool closed = false;
   js->closedFlag = &closed;
-  // No-op if JS already called close(): that close's completion still runs
-  // freeJsServer, which flips the flag.
-  srv->close(freeJsServer, js);
+  // If JS already called close(), that close's completion still runs
+  // freeJsServer, which flips the flag; it is not waited for any longer than
+  // its handles need (`now`).
+  srv->close(freeJsServer, js, /*now=*/true);
   while (!closed) uv_run(loop, UV_RUN_ONCE);
 }
 
@@ -1299,6 +1322,33 @@ static void TlsCheck(const FunctionCallbackInfo<Value>& args) {
   args.GetReturnValue().Set(str(iso, problem));
 }
 
+// The TLS context of a server's HTTP/3 side. Throws what is wrong when there
+// cannot be one: asked for by name, HTTP/3 is never quietly left out.
+static bool buildQuicContext(Isolate* iso, bool sslRequested, const SslConfig& ssl, TlsContext& out) {
+  const auto refuse = [iso](const char* code, const char* message) {
+    Local<Value> err = v8::Exception::Error(str(iso, message));
+    (void)err.As<Object>()->Set(iso->GetCurrentContext(), str(iso, "code"), str(iso, code)).FromMaybe(false);
+    iso->ThrowException(err);
+    return false;
+  };
+#if defined(MORO_HTTP3)
+  if (!sslRequested) return refuse("MORO_ENGINE_HTTP3_NEEDS_TLS", "http3 needs ssl: there is no HTTP/3 without TLS");
+  if (ssl.maxVersion != 0 && ssl.maxVersion < TLS1_3_VERSION) {
+    return refuse("MORO_ENGINE_HTTP3_NEEDS_TLS13", "http3 needs TLS 1.3, which ssl.maxVersion rules out");
+  }
+  SslConfig own = ssl;
+  own.quic = true;
+  return buildTlsContext(iso, own, out);
+#else
+  (void)sslRequested;
+  (void)ssl;
+  (void)out;
+  return refuse("MORO_ENGINE_HTTP3_UNAVAILABLE",
+                "http3 is not available: this process uses the engine binary on node's OpenSSL, and QUIC needs the "
+                "bundled TLS library (probe().tls says why this one was chosen)");
+#endif
+}
+
 static void Serve(const FunctionCallbackInfo<Value>& args) {
   Isolate* iso = args.GetIsolate();
   Local<Context> ctx = iso->GetCurrentContext();
@@ -1458,6 +1508,58 @@ static void Serve(const FunctionCallbackInfo<Value>& args) {
         getU32("headerTableSize", limits.http2.headerTableSize);
       }
     }
+    // options.http3: true, or an object of HTTP/3 settings. Unknown keys are
+    // ignored, here as above.
+    Local<Value> h3v;
+    if (opts->Get(ctx, str(iso, "http3")).ToLocal(&h3v)) {
+      if (h3v->IsBoolean()) {
+        limits.http3.enabled = h3v->BooleanValue(iso);
+      } else if (h3v->IsObject()) {
+        limits.http3.enabled = true;
+        Local<Object> h3o = h3v.As<Object>();
+        // A number of at least `least`; anything else leaves the default.
+        auto getU32 = [&](const char* name, auto& out, double least = 1) {
+          Local<Value> v;
+          if (h3o->Get(ctx, str(iso, name)).ToLocal(&v) && v->IsNumber()) {
+            const double d = v->NumberValue(ctx).FromMaybe(-1);
+            if (d >= least && d <= 2147483647.0) out = static_cast<std::remove_reference_t<decltype(out)>>(d);
+          }
+        };
+        getU32("maxConcurrentStreams", limits.http3.maxConcurrentStreams);
+        getU32("initialWindowSize", limits.http3.initialWindowSize);
+        getU32("connectionWindowSize", limits.http3.connectionWindowSize);
+        getU32("maxHeaderListSize", limits.http3.maxHeaderListSize);
+        getU32("socketBufferSize", limits.http3.socketBufferSize);
+        getU32("qpackMaxTableCapacity", limits.http3.qpackMaxTableCapacity, 0);
+        getU32("retryThreshold", limits.http3.retryThreshold, 0);
+        Local<Value> cc;
+        if (h3o->Get(ctx, str(iso, "congestionControl")).ToLocal(&cc) && cc->IsString()) {
+          String::Utf8Value name(iso, cc);
+          const std::string_view v(*name ? *name : "");
+          if (v == "reno") limits.http3.congestion = Http3Options::Reno;
+          else if (v == "bbr") limits.http3.congestion = Http3Options::Bbr;
+          else if (v != "cubic" && !optionErrors->HasCaught()) {
+            iso->ThrowException(v8::Exception::Error(str(iso, "http3.congestionControl must be 'cubic', 'reno' or 'bbr'")));
+          }
+        }
+        // altSvc: false for no Alt-Svc field, a string for its value.
+        Local<Value> alt;
+        if (h3o->Get(ctx, str(iso, "altSvc")).ToLocal(&alt)) {
+          if (alt->IsBoolean()) {
+            limits.http3.altSvc = alt->BooleanValue(iso);
+          } else if (alt->IsString()) {
+            String::Utf8Value text(iso, alt);
+            limits.http3.altSvcValue.assign(*text ? *text : "", *text ? text.length() : 0);
+            // It goes into the head of every response as it is.
+            if (!validValueBytes(reinterpret_cast<const unsigned char*>(limits.http3.altSvcValue.data()),
+                                 limits.http3.altSvcValue.size()) &&
+                !optionErrors->HasCaught()) {
+              iso->ThrowException(v8::Exception::Error(str(iso, "http3.altSvc is not a valid header value")));
+            }
+          }
+        }
+      }
+    }
   }
 
   if (optionErrors->HasCaught()) {
@@ -1488,6 +1590,12 @@ static void Serve(const FunctionCallbackInfo<Value>& args) {
   // Validate the TLS material BEFORE constructing the Server, so a config error throws cleanly with nothing to tear down.
   TlsContext tlsCtx;
   if (sslRequested && !buildTlsContext(iso, ssl, tlsCtx)) {
+    delete js;
+    return;
+  }
+  // HTTP/3 has a TLS context of its own, made from the same options.
+  TlsContext quicCtx;
+  if (limits.http3.enabled && !buildQuicContext(iso, sslRequested, ssl, quicCtx)) {
     delete js;
     return;
   }
@@ -1523,9 +1631,19 @@ static void Serve(const FunctionCallbackInfo<Value>& args) {
       !threadState().epollHookRegistered) {
     threadState().epollHookRegistered = true;
     node::AddEnvironmentCleanupHook(iso, cleanupEpollLoop, nullptr);
+    node::AtExit(node::GetCurrentEnvironment(iso->GetCurrentContext()), flushEpollLoop, nullptr);
   }
 #endif
   if (tlsCtx.valid()) js->server->adoptTls(std::move(tlsCtx));
+#if defined(MORO_HTTP3)
+  if (quicCtx.valid()) {
+    js->server->adoptQuicTls(std::move(quicCtx));
+    if (!threadState().quicHookRegistered) {
+      threadState().quicHookRegistered = true;
+      node::AtExit(node::GetCurrentEnvironment(iso->GetCurrentContext()), leaveQuic, nullptr);
+    }
+  }
+#endif
   uint32_t id = ++threadState().serverIdCounter;
   js->id = id;
   threadState().servers[id] = js;
@@ -1559,7 +1677,8 @@ static void Listen(const FunctionCallbackInfo<Value>& args) {
     const char* name = uvErr ? uv_err_name(uvErr) : "UNKNOWN";
     std::string msg = std::string("listen ") + name + " " +
                       (*host ? *host : "0.0.0.0") + ":" + std::to_string(port) +
-                      " (" + (uvErr ? uv_strerror(uvErr) : "bind/listen failed") + ")";
+                      " (" + (uvErr ? uv_strerror(uvErr) : "bind/listen failed") +
+                      (js->server->udpRefused() ? ", on UDP: http3 needs the port there too)" : ")");
     Local<Value> err = v8::Exception::Error(str(iso, msg));
     Local<Object> errObj = err.As<Object>();
     // FromMaybe, not Check: attaching diagnostic properties must never abort
@@ -1574,10 +1693,42 @@ static void Listen(const FunctionCallbackInfo<Value>& args) {
 }
 
 // close(serverId)
+// The server is gone: whoever asked to be told is told, on a clean stack.
+static void tellClosed(JsServer* js) {
+  if (js->onClosed.empty() || js->tearingDown) return;
+  Isolate* iso = js->isolate;
+  HandleScope scope(iso);
+  if (js->closeOnStack) {  // there was nothing to wait for
+    for (Global<Function>& fn : js->onClosed) iso->EnqueueMicrotask(fn.Get(iso));
+    return;
+  }
+  Local<Context> ctx = js->context.Get(iso);
+  Context::Scope ctxScope(ctx);
+  CallbackScopeFor cb(js, iso);
+  for (Global<Function>& fn : js->onClosed) {
+    TryCatch tryCatch(iso);
+    if (fn.Get(iso)->Call(ctx, ctx->Global(), 0, nullptr).IsEmpty()) { /* threw: reported below */ }
+    reportCaught(iso, tryCatch, "close callback");
+  }
+}
+
+// close(serverId[, callback])
 static void Close(const FunctionCallbackInfo<Value>& args) {
   JsServer* js = serverFrom(args);
+  const bool tell = args.Length() > 1 && args[1]->IsFunction();
+  if (!js || !js->server) {
+    if (tell) args.GetIsolate()->EnqueueMicrotask(args[1].As<Function>());  // gone already
+    return;
+  }
+  if (tell) js->onClosed.emplace_back(args.GetIsolate(), args[1].As<Function>());
   // close() is idempotent and, once every uv handle is reaped, deletes the Server and invokes freeJsServer(js) to release this server's JS state.
-  if (js && js->server) js->server->close(freeJsServer, js);
+  bool closed = false;
+  js->closedFlag = &closed;
+  js->closeOnStack = true;
+  js->server->close(freeJsServer, js);
+  if (closed) return;
+  js->closedFlag = nullptr;
+  js->closeOnStack = false;
 }
 
 // stopListening(serverId) - stop accepting new connections while in-flight
@@ -1622,6 +1773,14 @@ static void UpdateSsl(const FunctionCallbackInfo<Value>& args) {
   ssl.alpnH2 = current.alpnH2();
   TlsContext next;
   if (!buildTlsContext(iso, ssl, next)) return;
+#if defined(MORO_HTTP3)
+  // Both or neither: the certificate is the same one on TCP and on UDP.
+  if (js->server->http3Enabled()) {
+    TlsContext quic;
+    if (!buildQuicContext(iso, true, ssl, quic)) return;
+    js->server->adoptQuicTls(std::move(quic));
+  }
+#endif
   js->server->adoptTls(std::move(next));
 }
 
@@ -2358,6 +2517,13 @@ static void Probe(const FunctionCallbackInfo<Value>& args) {
   // serve() option `http2`: HTTP/2 by ALPN on a TLS listener and by prior
   // knowledge on a cleartext one, HTTP/1.1 beside it on the same port.
   setCap("http2", true);
+  // serve() option `http3`: HTTP/3 beside the TLS listener, on the UDP port
+  // of the same number. Only the binary that carries BoringSSL has it.
+#if defined(MORO_HTTP3)
+  setCap("http3", true);
+#else
+  setCap("http3", false);
+#endif
   setCap("wsDeflate", true);
   // Hardening surface: responseTimeoutMs / responseBackpressureLimit /
   // maxUriSize serve options are parsed.
@@ -2389,6 +2555,8 @@ static void Probe(const FunctionCallbackInfo<Value>& args) {
   // process.exit() inside a worker thread) is closed by a cleanup hook, so the
   // engine is safe to run inside worker_threads.
   setCap("workerThreads", true);
+  // close(serverId, callback): told when everything of the server is gone.
+  setCap("closeCallback", true);
   // V8 fast API calls installed on the hot entry points (respondPrepared,
   // respondPreparedEmpty, writeHeadPrepared, write, end, endWith, isAborted).
   setCap("fastCalls", g_fastInstalled);
@@ -2449,6 +2617,15 @@ static void Probe(const FunctionCallbackInfo<Value>& args) {
     (void)tls->Set(ctx, str(iso, "version"), str(iso, tlsLibraryVersion())).FromMaybe(false);
     set("tls", tls);
   }
+#if defined(MORO_HTTP3)
+  // The QUIC transport HTTP/3 runs on, and its release (tools/ngtcp2.json).
+  {
+    Local<Object> quic = Object::New(iso);
+    (void)quic->Set(ctx, str(iso, "library"), str(iso, "ngtcp2")).FromMaybe(false);
+    (void)quic->Set(ctx, str(iso, "version"), str(iso, quic::libraryVersion())).FromMaybe(false);
+    set("quic", quic);
+  }
+#endif
   set("notify", str(iso, g_notifyDeferred ? "deferred" : "sync"));
 #if defined(MORO_ENGINE_TEST_FAULTS)
   // A test build (tools/build.mjs --sanitize): the fault points of src/tls.h
@@ -2513,7 +2690,7 @@ static void Probe(const FunctionCallbackInfo<Value>& args) {
     // The socket budget: the thread's open connections, its share for what
     // the kernel queues for them, and the receive buffer each may have now
     // (0 while the system's own fits).
-    setBudget("connections", static_cast<double>(mem.conns));
+    setBudget("connections", static_cast<double>(mem.conns) + mem.quic);
     setBudget("sockets", mem.sockets == SIZE_MAX ? std::numeric_limits<double>::infinity()
                                                  : static_cast<double>(mem.sockets));
     setBudget("receiveBuffer", static_cast<double>(Server::receiveBufferNow(mem)));
@@ -2523,12 +2700,18 @@ static void Probe(const FunctionCallbackInfo<Value>& args) {
     set("bufferBudget", budget);
     // The calling thread's loop: turns that ran out of their time slice with
     // sockets still to serve, and the sockets waiting for a later turn now.
-    uint64_t cut = 0;
-    size_t waiting = 0;
-    Server::sliceStats(cut, waiting);
+    // Then the batches its turns were served in, the writes held in them, and
+    // the times those went before their batch was done.
+    const Server::TurnStats ts = Server::turnStats();
     Local<Object> turns = Object::New(iso);
-    (void)turns->Set(ctx, str(iso, "cut"), Number::New(iso, static_cast<double>(cut))).FromMaybe(false);
-    (void)turns->Set(ctx, str(iso, "waiting"), Number::New(iso, static_cast<double>(waiting))).FromMaybe(false);
+    auto setTurns = [&](const char* k, double v) {
+      (void)turns->Set(ctx, str(iso, k), Number::New(iso, v)).FromMaybe(false);
+    };
+    setTurns("cut", static_cast<double>(ts.cut));
+    setTurns("waiting", static_cast<double>(ts.waiting));
+    setTurns("batches", static_cast<double>(ts.batches));
+    setTurns("held", static_cast<double>(ts.held));
+    setTurns("early", static_cast<double>(ts.early));
     set("turns", turns);
     // The calling thread's servers that are in a group with those of other
     // threads, and the connections they have given to and taken from them.
@@ -2706,6 +2889,55 @@ static void Initialize(Local<Object> exports, Local<Value> module,
     fn->SetName(name);
     (void)exports->Set(context, name, fn).FromMaybe(false);
   }
+
+#if defined(MORO_ENGINE_TEST_FAULTS)
+  // Test builds only: turns the thread's event loop once from inside a
+  // handler, which no JavaScript can do and some addons do.
+  NODE_SET_METHOD(exports, "_testRunLoop", [](const FunctionCallbackInfo<Value>& args) {
+    (void)uv_run(node::GetCurrentEventLoop(args.GetIsolate()), UV_RUN_NOWAIT);
+  });
+#if defined(MORO_HTTP3)
+  // Test builds only: _testQuicDatagram(serverId, bytes, port) is a datagram
+  // from that port of 127.0.0.1 at that server's endpoint, whatever the kernel
+  // would have done with it; _testQuicState(serverId) is what the endpoint
+  // has counted.
+  NODE_SET_METHOD(exports, "_testQuicDatagram", [](const FunctionCallbackInfo<Value>& args) {
+    JsServer* js = serverFrom(args);
+    quic::Endpoint* e = js != nullptr ? js->server->testEndpoint() : nullptr;
+    if (e == nullptr || !args[1]->IsArrayBufferView()) return;
+    Local<v8::ArrayBufferView> view = args[1].As<v8::ArrayBufferView>();
+    std::string bytes(view->ByteLength(), '\0');
+    view->CopyContents(&bytes[0], bytes.size());
+    sockaddr_in at{};
+    uv_ip4_addr("127.0.0.1", args[2]->Int32Value(args.GetIsolate()->GetCurrentContext()).FromMaybe(0), &at);
+    UdpAddr peer;
+    peer.set(reinterpret_cast<const sockaddr*>(&at));
+    e->testDatagram(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), peer);
+  });
+  NODE_SET_METHOD(exports, "_testQuicState", [](const FunctionCallbackInfo<Value>& args) {
+    JsServer* js = serverFrom(args);
+    quic::Endpoint* e = js != nullptr ? js->server->testEndpoint() : nullptr;
+    if (e == nullptr) return;
+    Isolate* iso = args.GetIsolate();
+    Local<Context> ctx = iso->GetCurrentContext();
+    Local<Object> out = Object::New(iso);
+    const auto put = [&](const char* k, double v) { (void)out->Set(ctx, str(iso, k), Number::New(iso, v)).FromMaybe(false); };
+    const quic::Stats& s = e->stats();
+    put("accepted", static_cast<double>(s.accepted));
+    put("refused", static_cast<double>(s.refused));
+    put("retried", static_cast<double>(s.retried));
+    put("placed", static_cast<double>(s.placed));
+    put("forwarded", static_cast<double>(s.forwarded));
+    put("sent", static_cast<double>(s.sent));
+    put("open", static_cast<double>(e->connections().size()));
+    put("unproven", static_cast<double>(e->unprovenConnections()));
+    put("counted", static_cast<double>(e->testCounted()));
+    put("kept", static_cast<double>(e->testKept()));
+    put("segments", e->segmentsSends() ? 1 : 0);
+    args.GetReturnValue().Set(out);
+  });
+#endif
+#endif
 
   (void)exports->Set(context, str(iso, "version"), str(iso, kEngineVersion))
       .FromMaybe(false);

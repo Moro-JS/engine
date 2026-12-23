@@ -2,8 +2,8 @@
 
 MoroJS's native HTTP engine: a Moro-authored C++ core with raw-V8 bindings,
 shipped as **prebuilt binaries per platform x Node ABI**. It serves HTTP/1.1,
-HTTP/2 and WebSocket (with permessage-deflate) and terminates TLS in-process.
-MIT licensed.
+HTTP/2, HTTP/3 and WebSocket (with permessage-deflate) and terminates TLS
+in-process. MIT licensed.
 
 This is the meta package. It contains only a small JavaScript loader plus the
 TypeScript types; the actual `.node` binaries are delivered by per-platform
@@ -70,6 +70,16 @@ publishes a snapshot (every two to three weeks), so **keep this package
 updated** the way you keep Node.js updated; a TLS server on a build more than
 180 days old says so in a process warning (`MORO_ENGINE_TLS_STALE`). Details:
 [docs/TLS.md](https://github.com/Moro-JS/engine/blob/main/docs/TLS.md).
+
+## HTTP/3
+
+`serve({ ssl, http3: true })` serves HTTP/3 beside HTTP/1.1 and HTTP/2, on the
+UDP port with the number of the TCP port (from 1.4.0; off by default). It needs
+the default build, the one with the bundled TLS library, which carries the QUIC
+library [ngtcp2](https://github.com/ngtcp2/ngtcp2) as well;
+`engine.probe().capabilities.http3` says whether the loaded one has it. Settings
+and what it takes in production:
+[docs/API.md](https://github.com/Moro-JS/engine/blob/main/docs/API.md#http3).
 
 ## Supported platforms
 

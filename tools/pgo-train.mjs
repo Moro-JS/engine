@@ -47,6 +47,10 @@
 //   http2          prior knowledge and over TLS: GET and POST, a response
 //                  larger than one frame, and node's own client for
 //                  Huffman-coded and dynamic-table header blocks
+//   http3          over QUIC, with the tests' own client (node has none): the
+//                  request shapes, many at once and one at a time, a
+//                  browser's fields as literals and from the dynamic table,
+//                  bodies both ways, new connections
 //   uring, uv      Linux, where the groups above run on epoll: a mix of all
 //                  of them on the io_uring transport (where the kernel and
 //                  the sandbox allow it; MORO_PGO_REQUIRE=uring makes its
@@ -91,6 +95,7 @@ export const TRAINING_GROUPS = [
   { name: 'ws-deflate', share: 0.025, weight: 8 },
   { name: 'tls', share: 0.07, weight: 4 },
   { name: 'http2', share: 0.05, weight: 2 },
+  { name: 'http3', share: 0.05, weight: 2 },
   { name: 'uring', share: 0.01, weight: 1, transport: 'uring', platform: 'linux' },
   { name: 'uv', share: 0.01, weight: 1, transport: 'uv', platform: 'linux' },
   { name: 'suites', share: 0.2, weight: 2 },
@@ -712,6 +717,70 @@ async function runGroup(group, scale) {
     }
   }
 
+  // ---- HTTP/3 ----
+  // The client writes and reads every packet in JavaScript, so there are fewer
+  // requests here than above; what counts is the mix.
+  async function trainHttp3() {
+    if (!caps.http3) return skipped('this binary has no HTTP/3');
+    const { H3Client, encodeSection, h3frame, prefixInt } = await import(new URL('../test/http3-client.mjs', import.meta.url));
+    const s = startServer({ ssl, http3: true });
+    const connect = () => H3Client.connect({ port: s.port, window: 1 << 26, streamWindow: 1 << 24 });
+    const lines = (text) => text.split(CRLF).slice(1).filter(Boolean).map((l) => [l.slice(0, l.indexOf(':')).toLowerCase(), l.slice(l.indexOf(':') + 2)]).filter(([name]) => name !== 'host' && name !== 'connection');
+    // A request as it goes on its stream, made once: HEADERS, and DATA with a body.
+    const wire = (method, path, { fields = [], body = null, huffman = false } = {}) =>
+      Buffer.concat([
+        h3frame(0x1, encodeSection([[':method', method], [':scheme', 'https'], [':authority', 'localhost'], [':path', path], ...fields], { huffman })),
+        ...(body ? [h3frame(0x0, body)] : []),
+      ]);
+    // `streams` of them at once, `rounds` times.
+    const rounds = async (client, count, request, streams = 32) => {
+      for (let i = 0; i < count; i++) {
+        const all = [];
+        for (let k = 0; k < streams; k++) {
+          const st = client.openBidi();
+          st.write(request, true);
+          all.push(st.done);
+        }
+        for (const how of await Promise.all(all)) {
+          if (how.reset !== null || how.closed) throw new Error('the server ended an HTTP/3 training request');
+        }
+      }
+    };
+    phase('request shapes');
+    const c = await connect();
+    await rounds(c, n(300), wire('GET', '/'));
+    await rounds(c, n(2000), wire('GET', '/'), 1);
+    for (const path of ['/tpl', '/static', '/stream', '/user/42']) await rounds(c, n(80), wire('GET', path));
+    for (const path of ['/empty', '/nocontent', '/missing']) await rounds(c, n(30), wire('GET', path));
+    await rounds(c, n(80), wire('POST', '/echo', { fields: [['content-type', 'application/json'], ['content-length', String(JSON_BODY.length)]], body: Buffer.from(JSON_BODY) }));
+    phase('browser fields: literals, Huffman-coded, from the table');
+    const fields = lines(browserGet);
+    await rounds(c, n(60), wire('GET', '/hdr?page=2', { fields }));
+    await rounds(c, n(120), wire('GET', '/hdr?page=2', { fields, huffman: true }));
+    const names = fields.filter(([name]) => name !== 'cookie');
+    const encoder = c.openEncoder();
+    encoder.write(Buffer.concat([prefixInt(4096, 5, 0x20), ...names.map(([name, value]) => Buffer.concat([prefixInt(name.length, 5, 0x40), Buffer.from(name), prefixInt(value.length, 7), Buffer.from(value)]))]));
+    await rounds(c, n(1), wire('GET', '/')); // (they have arrived when these are answered)
+    const plain = encodeSection([[':method', 'GET'], [':scheme', 'https'], [':authority', 'localhost'], [':path', '/hdr?page=2']]).subarray(2);
+    // All of them needed, base at the last: then each by its distance from it.
+    const table = Buffer.concat([prefixInt((names.length % 256) + 1, 8), Buffer.from([0]), plain, ...names.map((_, i) => prefixInt(names.length - 1 - i, 6, 0x80))]);
+    await rounds(c, n(150), h3frame(0x1, table));
+    phase('bodies');
+    await rounds(c, n(100), wire('GET', '/big'), 4);
+    await rounds(c, n(40), wire('POST', '/echo', { body: Buffer.alloc(65536, 0x5a) }), 4);
+    c.close();
+    phase('16 connections, and new ones');
+    const clients = await Promise.all(Array.from({ length: 16 }, connect));
+    await Promise.all(clients.map((x) => rounds(x, n(40), wire('GET', '/'), 8)));
+    for (const x of clients) x.close();
+    for (let i = 0; i < n(200); i++) {
+      const x = await connect();
+      await rounds(x, 1, wire('GET', '/'), 1);
+      x.close();
+    }
+    engine.close(s.sid);
+  }
+
   // ---- one transport, a mix of every protocol ----
   async function trainTransportMix() {
     const s = startServer({});
@@ -759,6 +828,7 @@ async function runGroup(group, scale) {
     'ws-deflate': trainWsDeflate,
     tls: trainTls,
     http2: trainHttp2,
+    http3: trainHttp3,
     uring: trainTransportMix,
     uv: trainTransportMix,
   }[group.name];

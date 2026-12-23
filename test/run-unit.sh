@@ -20,6 +20,10 @@ echo "shrink unit tests ..."
 $CXX -std=c++20 -O2 -fno-exceptions "$DIR/shrink-unit.cpp" -o /tmp/moro_shrinktest
 /tmp/moro_shrinktest
 
+echo "turn-batch unit tests ..."
+$CXX -std=c++20 -O2 "$DIR/turn-batch-unit.cpp" -o /tmp/moro_turnbatchtest
+/tmp/moro_turnbatchtest
+
 echo "response-template unit tests ..."
 $CXX -std=c++20 -O2 "$DIR/response-template-unit.cpp" -o /tmp/moro_tpltest
 /tmp/moro_tpltest
@@ -52,6 +56,10 @@ $CXX -std=c++20 -O2 "$DIR/http-parser-unit.cpp" -o /tmp/moro_hptest
 echo "HTTP/2 unit tests ..."
 $CXX -std=c++20 -O2 "$DIR/http2-unit.cpp" -o /tmp/moro_h2test
 /tmp/moro_h2test "$DIR/fixtures/hpack-vectors.txt"
+
+echo "HTTP/3 unit tests ..."
+$CXX -std=c++20 -O2 "$DIR/http3-unit.cpp" -o /tmp/moro_h3test
+/tmp/moro_h3test "$DIR/fixtures/qpack-vectors.txt"
 
 echo "WebSocket unit tests ..."
 $CXX -std=c++20 -O2 "$DIR/websocket-unit.cpp" -o /tmp/moro_wstest

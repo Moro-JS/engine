@@ -19,6 +19,8 @@ FUZZ_MODE=merge sh test/fuzz/run.sh pmd   # minimize a target's corpus in place
 | `httpdiff` | `fuzz_http_diff.cc` | The HTTP/1.1 parser's three paths (buffered, in-place with stored headers, in-place storing nothing) against each other, whole and split: any difference in status, request or leftover aborts |
 | `ws`   | `fuzz_websocket.cc`     | WebSocket framing/masking/UTF-8  |
 | `http2` | `fuzz_http2.cc`        | HTTP/2 session and HPACK (`src/http2.h`), with a host that answers at once, later, or never, writes its answers whole or in pieces, and stops the session part-way through its input - which must change nothing but when things happen |
+| `http3` | `fuzz_http3.cc`        | HTTP/3 session (`src/http3.h`), over the unit tests' transport (`test/http3_wire.h`), whose checks trap: lent memory unchanged until acknowledged, nothing credited that did not arrive, no write after an end, and nothing left waiting or held when all is over |
+| `qpack` | `fuzz_qpack.cc`        | QPACK decoder (`src/qpack.h`): the same bytes to two of them, whole and one at a time, which must agree on everything |
 | `tls`  | `fuzz_tls_transport.cc` | TLS pump state machine (`src/tls.h`) |
 | `pmd`  | `fuzz_ws_deflate.cc`    | permessage-deflate inflate path (`src/ws_deflate.h`) |
 
@@ -42,6 +44,18 @@ given back under limits small enough to reach (bit 3), an answer written in
 pieces behind a window the peer opens later, and a session paused at every
 request (bit 4), where the harness runs the input twice and aborts if pausing
 changed a request, an abort or a byte on the wire.
+
+### HTTP/3 and QPACK seeds (`corpus/http3/*.raw`, `corpus/qpack/*.raw`)
+
+For `http3`, byte 0 is how the session and its host are set up and the rest a
+list of operations - bytes on a stream, a good request head, a frame, the end of
+a read, a flush, windows, acknowledgments, resets, answers - as the top of
+`fuzz_http3.cc` lists them. For `qpack`, byte 0 picks the table's capacity and
+the rest is pieces of the encoder stream and field sections, each behind a byte
+with its kind and length. The seeds have a request of every shape, the QPACK
+table in use, priorities, an answer in parts behind windows, GOAWAY, a request
+that times out, small limits and small windows, and the RFC's own QPACK
+examples.
 
 ### permessage-deflate seeds (`corpus/pmd/*.raw`)
 

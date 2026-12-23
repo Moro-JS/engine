@@ -33,7 +33,7 @@ jobs:
       matrix:
         # One job per harness so nightlies parallelize; every target of
         # test/fuzz/run.sh is in this list.
-        fuzzer: [http, httpdiff, ws, http2, tls, pmd, uring]
+        fuzzer: [http, httpdiff, ws, http2, http3, qpack, tls, pmd, uring]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -99,7 +99,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        fuzzer: [http, httpdiff, ws, http2, tls, pmd, uring]
+        fuzzer: [http, httpdiff, ws, http2, http3, qpack, tls, pmd, uring]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 

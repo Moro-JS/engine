@@ -3,8 +3,9 @@ name: ci
 # One per-commit gate. Everything that decides "is this commit good" lives here:
 # C++ unit tests, the addon driven through the conformance/hardening suites, the
 # full cross-platform build + smoke matrix, ASan/UBSan, and a fuzz-harness smoke.
-# Every build produces two binaries per ABI - BoringSSL inside, or linked to
-# node's OpenSSL - and `npm run test:suites` runs against both.
+# Every build produces two binaries per ABI - BoringSSL and ngtcp2 (QUIC, for
+# HTTP/3) inside, or linked to node's OpenSSL and without HTTP/3 - and
+# `npm run test:suites` runs against both.
 # Branch protection should require ONLY the `ci-success` job at the bottom — it
 # goes green iff every job here passed.
 #
@@ -15,13 +16,18 @@ on:
   push:
     branches: [main]
   pull_request:
-  # boringssl-roll.yml runs this whole gate against a candidate BoringSSL
-  # before the pin file is committed: `boringssl_pin` overrides
-  # tools/boringssl.json for every build in the run.
+  # boringssl-roll.yml and ngtcp2-roll.yml run this whole gate against a
+  # candidate before its pin file is committed: `boringssl_pin` overrides
+  # tools/boringssl.json, `ngtcp2_pin` tools/ngtcp2.json, for every build in
+  # the run.
   workflow_call:
     inputs:
       boringssl_pin:
         description: '<tag>@<commit> to build instead of the pinned BoringSSL'
+        type: string
+        default: ''
+      ngtcp2_pin:
+        description: '<tag>@<commit> to build instead of the pinned ngtcp2'
         type: string
         default: ''
       # release.yml runs this gate inside a release run, which uploads its own
@@ -39,9 +45,11 @@ on:
 permissions:
   contents: read
 
-# Empty unless called with a candidate (tools/boringssl.mjs ignores an empty value).
+# Empty unless called with a candidate (tools/boringssl.mjs and
+# tools/ngtcp2.mjs ignore an empty value).
 env:
   MORO_BORINGSSL_PIN: ${{ inputs.boringssl_pin }}
+  MORO_NGTCP2_PIN: ${{ inputs.ngtcp2_pin }}
 
 # Keep the gate snappy: drop superseded runs on the same ref. (github.workflow
 # is the caller's name when this file is called, so a roll's verification and
@@ -86,11 +94,14 @@ jobs:
         node-version: [20, 22, 24, 26]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # BoringSSL (the bundled-TLS binary) is built once per pin and toolchain.
+      # BoringSSL and ngtcp2 (inside the bundled-TLS binary) are built once per
+      # pin and toolchain.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: build/boringssl
-          key: boringssl-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('tools/boringssl.json', 'tools/boringssl.mjs') }}
+          path: |
+            build/boringssl
+            build/ngtcp2
+          key: libraries-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('tools/boringssl.json', 'tools/boringssl.mjs', 'tools/ngtcp2.json', 'tools/ngtcp2.mjs') }}
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: ${{ matrix.node-version }}
@@ -123,11 +134,14 @@ jobs:
             envvar: MORO_ENGINE_BATCH=0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # BoringSSL (the bundled-TLS binary) is built once per pin and toolchain.
+      # BoringSSL and ngtcp2 (inside the bundled-TLS binary) are built once per
+      # pin and toolchain.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: build/boringssl
-          key: boringssl-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('tools/boringssl.json', 'tools/boringssl.mjs') }}
+          path: |
+            build/boringssl
+            build/ngtcp2
+          key: libraries-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('tools/boringssl.json', 'tools/boringssl.mjs', 'tools/ngtcp2.json', 'tools/ngtcp2.mjs') }}
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 24
@@ -152,11 +166,14 @@ jobs:
       MORO_ENGINE_REQUIRE_TRANSPORT: uring
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # BoringSSL (the bundled-TLS binary) is built once per pin and toolchain.
+      # BoringSSL and ngtcp2 (inside the bundled-TLS binary) are built once per
+      # pin and toolchain.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: build/boringssl
-          key: boringssl-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('tools/boringssl.json', 'tools/boringssl.mjs') }}
+          path: |
+            build/boringssl
+            build/ngtcp2
+          key: libraries-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('tools/boringssl.json', 'tools/boringssl.mjs', 'tools/ngtcp2.json', 'tools/ngtcp2.mjs') }}
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: ${{ matrix.node-version }}
@@ -181,25 +198,28 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # BoringSSL (the bundled-TLS binary) is built once per pin and toolchain.
+      # BoringSSL and ngtcp2 (inside the bundled-TLS binary) are built once per
+      # pin and toolchain.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: build/boringssl
-          key: boringssl-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('tools/boringssl.json', 'tools/boringssl.mjs') }}
+          path: |
+            build/boringssl
+            build/ngtcp2
+          key: libraries-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('tools/boringssl.json', 'tools/boringssl.mjs', 'tools/ngtcp2.json', 'tools/ngtcp2.mjs') }}
       - name: Build engine (host ABI 24) inside the container image
         run: |
-          docker run --rm -e MORO_BORINGSSL_PIN -v "$PWD:/repo" -w /repo node:24-bookworm \
+          docker run --rm -e MORO_BORINGSSL_PIN -e MORO_NGTCP2_PIN -v "$PWD:/repo" -w /repo node:24-bookworm \
             sh -c "apt-get update -qq >/dev/null && apt-get install -y -qq g++ cmake git >/dev/null && CXX=g++ node tools/build.mjs"
       - name: io_uring blocked by seccomp -> epoll, with the reason
         run: |
-          docker run --rm --security-opt seccomp=test/ci/seccomp-block-io_uring.json -e MORO_BORINGSSL_PIN \
+          docker run --rm --security-opt seccomp=test/ci/seccomp-block-io_uring.json -e MORO_BORINGSSL_PIN -e MORO_NGTCP2_PIN \
             -v "$PWD:/repo" -w /repo -e MORO_ENGINE_TRANSPORT=uring -e MORO_ENGINE_REQUIRE_TRANSPORT=epoll node:24-bookworm \
             sh -c "node -e \"const p=require('./packages/engine').probe(); console.log(p.transport, '-', p.transportReason); if (p.transport!=='epoll' || !/EPERM|ENOSYS/.test(p.transportReason)) process.exit(1)\" && npm run test:smoke && node --test test/conformance.test.mjs test/probe-transport.test.mjs"
-      # MORO_BORINGSSL_PIN goes into the test containers too: the suites compare
-      # the binary's BoringSSL with tools/boringssl.json unless a roll overrides it.
+      # The pins go into the test containers too: the suites compare the binary's
+      # BoringSSL and ngtcp2 with tools/*.json unless a roll overrides them.
       - name: seccomp lifted -> io_uring inside the container
         run: |
-          docker run --rm --security-opt seccomp=unconfined -e MORO_BORINGSSL_PIN \
+          docker run --rm --security-opt seccomp=unconfined -e MORO_BORINGSSL_PIN -e MORO_NGTCP2_PIN \
             -v "$PWD:/repo" -w /repo -e MORO_ENGINE_TRANSPORT=uring -e MORO_ENGINE_REQUIRE_TRANSPORT=uring node:24-bookworm \
             sh -c "uname -r && npm run test:smoke && npm run test:suites"
 
@@ -223,7 +243,7 @@ jobs:
           path: build/
       - name: Smoke + suites on io_uring (Alpine)
         run: |
-          docker run --rm --security-opt seccomp=unconfined -e MORO_BORINGSSL_PIN -v "$PWD:/repo" -w /repo \
+          docker run --rm --security-opt seccomp=unconfined -e MORO_BORINGSSL_PIN -e MORO_NGTCP2_PIN -v "$PWD:/repo" -w /repo \
             -e MORO_ENGINE_TRANSPORT=uring -e MORO_ENGINE_REQUIRE_TRANSPORT=uring node:24-alpine \
             sh -c "uname -r && npm run test:smoke && npm run test:suites && npm run test:soak"
 
@@ -270,6 +290,11 @@ jobs:
           clang++ -std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
             test/http2-unit.cpp -o /tmp/moro_h2_asan
           /tmp/moro_h2_asan test/fixtures/hpack-vectors.txt
+      - name: HTTP/3 unit tests (ASan/UBSan)
+        run: |
+          clang++ -std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+            test/http3-unit.cpp -o /tmp/moro_h3_asan
+          /tmp/moro_h3_asan test/fixtures/qpack-vectors.txt
       - name: WebSocket unit tests (ASan/UBSan)
         run: |
           clang++ -std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
@@ -293,7 +318,14 @@ jobs:
       fail-fast: false
       matrix:
         transport: [epoll, uv, uring]
+        every_turn: ['']
+        # The epoll transport once more with every turn served in batches: they
+        # begin at sixteen ready sockets, and most tests have one or two.
+        include:
+          - transport: epoll
+            every_turn: '1'
     env:
+      MORO_ENGINE_TEST_BATCH_ALL: ${{ matrix.every_turn }}
       # detect_leaks=0: Node itself reports benign leaks at exit that would
       # drown real findings; ASan's memory-error detection is unaffected.
       ASAN_OPTIONS: abort_on_error=1:halt_on_error=1:detect_leaks=0
@@ -308,11 +340,14 @@ jobs:
       MORO_ENGINE_REQUIRE_TRANSPORT: ${{ matrix.transport }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # BoringSSL (the bundled-TLS binary) is built once per pin and toolchain.
+      # BoringSSL and ngtcp2 (inside the bundled-TLS binary) are built once per
+      # pin and toolchain.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: build/boringssl
-          key: boringssl-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('tools/boringssl.json', 'tools/boringssl.mjs') }}
+          path: |
+            build/boringssl
+            build/ngtcp2
+          key: libraries-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('tools/boringssl.json', 'tools/boringssl.mjs', 'tools/ngtcp2.json', 'tools/ngtcp2.mjs') }}
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 24
@@ -322,6 +357,10 @@ jobs:
         run: |
           export LD_PRELOAD="$(g++ -print-file-name=libasan.so) $(g++ -print-file-name=libubsan.so)"
           npm run test:suites
+      - name: HTTP/3 soak against the sanitized addon
+        run: |
+          export LD_PRELOAD="$(g++ -print-file-name=libasan.so) $(g++ -print-file-name=libubsan.so)"
+          npm run test:soak-http3
 
   # ── Fuzz-harness smoke (the sustained campaign is nightly in fuzz.yml) ───────
 
@@ -334,7 +373,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        fuzzer: [http, httpdiff, ws, http2, tls, pmd, uring]
+        fuzzer: [http, httpdiff, ws, http2, http3, qpack, tls, pmd, uring]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install clang (+ OpenSSL/zlib headers for the tls/pmd harnesses)
@@ -351,7 +390,8 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # BoringSSL (the bundled-TLS binary) is built once per pin and toolchain.
+      # BoringSSL and ngtcp2 (inside the bundled-TLS binary) are built once per
+      # pin and toolchain.
       # Restored here and saved as soon as the build is done (below), not at
       # the end of the job: a job that fails or is cancelled after building
       # would otherwise save nothing, and the next run builds it again for
@@ -359,8 +399,10 @@ jobs:
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: tlscache
         with:
-          path: build/boringssl
-          key: boringssl-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('tools/boringssl.json', 'tools/boringssl.mjs') }}
+          path: |
+            build/boringssl
+            build/ngtcp2
+          key: libraries-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('tools/boringssl.json', 'tools/boringssl.mjs', 'tools/ngtcp2.json', 'tools/ngtcp2.mjs') }}
       - name: Use Homebrew LLVM (clang 18+ for Node 25/26 V8 headers)
         run: |
           brew list llvm >/dev/null 2>&1 || brew install llvm
@@ -374,7 +416,9 @@ jobs:
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: steps.tlscache.outputs.cache-hit != 'true'
         with:
-          path: build/boringssl
+          path: |
+            build/boringssl
+            build/ngtcp2
           key: ${{ steps.tlscache.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: built
@@ -507,11 +551,14 @@ jobs:
       MORO_ENGINE_REQUIRE_TRANSPORT: uv
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # BoringSSL (the bundled-TLS binary) is built once per pin and toolchain.
+      # BoringSSL and ngtcp2 (inside the bundled-TLS binary) are built once per
+      # pin and toolchain.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: build/boringssl
-          key: boringssl-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('tools/boringssl.json', 'tools/boringssl.mjs') }}
+          path: |
+            build/boringssl
+            build/ngtcp2
+          key: libraries-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('tools/boringssl.json', 'tools/boringssl.mjs', 'tools/ngtcp2.json', 'tools/ngtcp2.mjs') }}
       - name: Use Homebrew LLVM (clang 18+ for Node 25/26 V8 headers)
         run: |
           brew list llvm >/dev/null 2>&1 || brew install llvm
@@ -545,11 +592,14 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # BoringSSL (the bundled-TLS binary) is built once per pin and toolchain.
+      # BoringSSL and ngtcp2 (inside the bundled-TLS binary) are built once per
+      # pin and toolchain.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: build/boringssl
-          key: boringssl-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ matrix.image }}-${{ hashFiles('tools/boringssl.json', 'tools/boringssl.mjs', 'tools/linux-gnu-build.sh') }}
+          path: |
+            build/boringssl
+            build/ngtcp2
+          key: libraries-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ matrix.image }}-${{ hashFiles('tools/boringssl.json', 'tools/boringssl.mjs', 'tools/ngtcp2.json', 'tools/ngtcp2.mjs', 'tools/linux-gnu-build.sh') }}
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 24
@@ -557,7 +607,7 @@ jobs:
         env:
           IMAGE: ${{ matrix.image }}
         run: |
-          docker run --rm -e MORO_BORINGSSL_PIN -v "$PWD:/repo" -w /repo -v "$(dirname "$(dirname "$(command -v node)")"):/opt/node:ro" \
+          docker run --rm -e MORO_BORINGSSL_PIN -e MORO_NGTCP2_PIN -v "$PWD:/repo" -w /repo -v "$(dirname "$(dirname "$(command -v node)")"):/opt/node:ro" \
             "$IMAGE" sh tools/linux-gnu-build.sh node tools/build.mjs --all
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: built
@@ -626,14 +676,17 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # BoringSSL (the bundled-TLS binary) is built once per pin and toolchain.
+      # BoringSSL and ngtcp2 (inside the bundled-TLS binary) are built once per
+      # pin and toolchain.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: build/boringssl
-          key: boringssl-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('tools/boringssl.json', 'tools/boringssl.mjs') }}
+          path: |
+            build/boringssl
+            build/ngtcp2
+          key: libraries-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('tools/boringssl.json', 'tools/boringssl.mjs', 'tools/ngtcp2.json', 'tools/ngtcp2.mjs') }}
       - name: Build in Alpine container (musl)
         run: |
-          docker run --rm -e MORO_BORINGSSL_PIN -v "$PWD:/repo" -w /repo node:24-alpine \
+          docker run --rm -e MORO_BORINGSSL_PIN -e MORO_NGTCP2_PIN -v "$PWD:/repo" -w /repo node:24-alpine \
             sh -c "apk add --no-cache build-base clang lld llvm cmake git linux-headers && node tools/build.mjs --all"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: built
@@ -676,17 +729,20 @@ jobs:
       IMAGE: quay.io/pypa/manylinux_2_28_x86_64:2026.11.14-1@sha256:d086f64cddcace250ef0f0073583c51b8298159303290a730c9f59bd91edfd2c
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # BoringSSL (the bundled-TLS binary) is built once per pin and toolchain.
+      # BoringSSL and ngtcp2 (inside the bundled-TLS binary) are built once per
+      # pin and toolchain.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: build/boringssl
-          key: boringssl-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ env.IMAGE }}-${{ hashFiles('tools/boringssl.json', 'tools/boringssl.mjs', 'tools/linux-gnu-build.sh') }}
+          path: |
+            build/boringssl
+            build/ngtcp2
+          key: libraries-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ env.IMAGE }}-${{ hashFiles('tools/boringssl.json', 'tools/boringssl.mjs', 'tools/ngtcp2.json', 'tools/ngtcp2.mjs', 'tools/linux-gnu-build.sh') }}
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 24
       - name: PGO cycle (strict), in the glibc 2.28 image
         run: |
-          docker run --rm --security-opt seccomp=unconfined -e MORO_BORINGSSL_PIN -e MORO_PGO_REQUIRE=uring \
+          docker run --rm --security-opt seccomp=unconfined -e MORO_BORINGSSL_PIN -e MORO_NGTCP2_PIN -e MORO_PGO_REQUIRE=uring \
             -v "$PWD:/repo" -w /repo -v "$(dirname "$(dirname "$(command -v node)")"):/opt/node:ro" \
             "$IMAGE" sh tools/linux-gnu-build.sh node tools/pgo.mjs --strict --abi 137,147
       - name: Smoke + every suite against the PGO-optimised binary
@@ -701,11 +757,14 @@ jobs:
       CXX: g++
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # BoringSSL (the bundled-TLS binary) is built once per pin and toolchain.
+      # BoringSSL and ngtcp2 (inside the bundled-TLS binary) are built once per
+      # pin and toolchain.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: build/boringssl
-          key: boringssl-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('tools/boringssl.json', 'tools/boringssl.mjs') }}
+          path: |
+            build/boringssl
+            build/ngtcp2
+          key: libraries-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('tools/boringssl.json', 'tools/boringssl.mjs', 'tools/ngtcp2.json', 'tools/ngtcp2.mjs') }}
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 24
@@ -717,6 +776,30 @@ jobs:
       - name: Run h1spec against the engine
         run: bash test/h1spec/run.sh  # the script uses bash (set -o pipefail); sh is dash on Ubuntu
 
+  # QUIC and HTTP/3 conformance against h3spec, pinned by version and hash:
+  # 85 cases (and one that needs 0-RTT, which the engine does not offer).
+  h3spec:
+    runs-on: ubuntu-latest
+    env:
+      CXX: g++
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # BoringSSL and ngtcp2 (inside the bundled-TLS binary) are built once per
+      # pin and toolchain.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            build/boringssl
+            build/ngtcp2
+          key: libraries-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('tools/boringssl.json', 'tools/boringssl.mjs', 'tools/ngtcp2.json', 'tools/ngtcp2.mjs') }}
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+      - name: Build engine for this Node ABI
+        run: node tools/build.mjs --tls=boringssl
+      - name: Run h3spec against the engine
+        run: sudo apt-get install -y libgmp10 >/dev/null && sh test/run-h3spec.sh
+
   # Windows (MSVC): build.mjs downloads the per-version node.lib
   # (SHASUMS-verified) and compiles with cl.exe (/DELAYLOAD:node.exe + the
   # delay-load hook so the addon binds to any host exe name). BoringSSL is
@@ -725,11 +808,14 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # BoringSSL (the bundled-TLS binary) is built once per pin and toolchain.
+      # BoringSSL and ngtcp2 (inside the bundled-TLS binary) are built once per
+      # pin and toolchain.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: build/boringssl
-          key: boringssl-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('tools/boringssl.json', 'tools/boringssl.mjs') }}
+          path: |
+            build/boringssl
+            build/ngtcp2
+          key: libraries-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('tools/boringssl.json', 'tools/boringssl.mjs', 'tools/ngtcp2.json', 'tools/ngtcp2.mjs') }}
       # Third-party action pinned to a full commit SHA (supply-chain integrity);
       # Dependabot (.github/dependabot.yml) bumps the SHA + comment on new tags.
       - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
@@ -800,14 +886,17 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # BoringSSL (the bundled-TLS binary) is built once per pin and toolchain.
+      # BoringSSL and ngtcp2 (inside the bundled-TLS binary) are built once per
+      # pin and toolchain.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: build/boringssl
-          key: boringssl-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('tools/boringssl.json', 'tools/boringssl.mjs') }}
+          path: |
+            build/boringssl
+            build/ngtcp2
+          key: libraries-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('tools/boringssl.json', 'tools/boringssl.mjs', 'tools/ngtcp2.json', 'tools/ngtcp2.mjs') }}
       - name: PGO cycle (strict), smoke and suites in Alpine (musl)
         run: |
-          docker run --rm --security-opt seccomp=unconfined -e MORO_BORINGSSL_PIN -e MORO_PGO_REQUIRE=uring -v "$PWD:/repo" -w /repo node:24-alpine \
+          docker run --rm --security-opt seccomp=unconfined -e MORO_BORINGSSL_PIN -e MORO_NGTCP2_PIN -e MORO_PGO_REQUIRE=uring -v "$PWD:/repo" -w /repo node:24-alpine \
             sh -c "apk add --no-cache build-base clang compiler-rt lld llvm cmake git linux-headers && node tools/pgo.mjs --strict && npm run test:smoke && npm run test:suites"
 
   # The MSVC PGO cycle release.yml runs for the published Windows binaries
@@ -821,11 +910,14 @@ jobs:
       MORO_ENGINE_REQUIRE_TRANSPORT: uv
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # BoringSSL (the bundled-TLS binary) is built once per pin and toolchain.
+      # BoringSSL and ngtcp2 (inside the bundled-TLS binary) are built once per
+      # pin and toolchain.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: build/boringssl
-          key: boringssl-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('tools/boringssl.json', 'tools/boringssl.mjs') }}
+          path: |
+            build/boringssl
+            build/ngtcp2
+          key: libraries-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('tools/boringssl.json', 'tools/boringssl.mjs', 'tools/ngtcp2.json', 'tools/ngtcp2.mjs') }}
       - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
       # BoringSSL's x64 assembly on Windows is NASM source.
       - name: Install NASM
@@ -883,6 +975,7 @@ jobs:
       - pgo-musl
       - pgo-windows
       - h1spec
+      - h3spec
       - asan-ubsan
       - asan-addon
       - fuzz-smoke

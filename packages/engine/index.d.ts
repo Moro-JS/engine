@@ -18,6 +18,11 @@ export interface EngineCapabilities {
    *  a TLS listener, by prior knowledge on a cleartext one, with HTTP/1.1
    *  served beside it on the same port. */
   http2: boolean;
+  /** HTTP/3 via ServeOptions.http3 (engine >= 1.4.0) can be served by the
+   *  binary that was loaded. True for the one that carries BoringSSL, false
+   *  for the one that uses the running node's OpenSSL, which has no interface
+   *  for QUIC (probe().tls says which it is, and why). */
+  http3: boolean;
   /** WebSocket permessage-deflate (RFC 7692) via ServeOptions.wsDeflate. */
   wsDeflate: boolean;
   /** The response-side / target-size hardening options are parsed:
@@ -54,6 +59,9 @@ export interface EngineCapabilities {
    *  (worker.terminate(), process.exit() inside a worker thread) is closed by
    *  an environment cleanup hook, so the engine is safe inside worker_threads. */
   workerThreads: boolean;
+  /** close() takes a callback, which it calls when everything of the server is
+   *  gone (engine >= 1.4.0). */
+  closeCallback: boolean;
   /** V8 fast API calls are installed on the hot entry points (respondPrepared,
    *  respondPreparedEmpty, writeHeadPrepared, write, end, endWith, isAborted):
    *  optimised callers invoke the engine directly, skipping the V8 callback
@@ -177,6 +185,9 @@ export interface EngineProbeResult {
   fastApi?: FastApiInfo;
   /** TLS library in use (1.1.20 and later). */
   tls?: EngineTlsInfo;
+  /** 1.4.0: the QUIC library HTTP/3 runs on ('ngtcp2') and its release. Absent
+   *  where there is no HTTP/3 (capabilities.http3). */
+  quic?: { library: string; version: string };
   /** I/O transport in use: 'epoll' (Linux default since 1.1.10: the engine's
    *  own readiness loop on one uv_poll, no libuv stream per connection),
    *  'uring' (Linux 6.1+, MORO_ENGINE_TRANSPORT=uring, when the sandbox
@@ -236,8 +247,14 @@ export interface EngineProbeResult {
   /** 1.2.4: the calling thread's event loop under load (epoll transport;
    *  zeros elsewhere). `cut`: loop turns that used up their time slice with
    *  sockets still to serve. `waiting`: sockets waiting for a later turn
-   *  now. Both are zero on a loop that is keeping up. */
-  turns?: { cut: number; waiting: number };
+   *  now. Both are zero on a loop that is keeping up.
+   *  1.4.0 adds the batches a busy turn is served in (docs/API.md, "A busy
+   *  turn is served in batches"). `batches`: how many there have been.
+   *  `held`: writes that were held in them and sent together. `early`: times
+   *  what was held was sent before its batch was done, because it had waited
+   *  as long as it may. All three stay zero while turns are small, with
+   *  MORO_ENGINE_TURN_BATCH=0, and where reading the clock is slow. */
+  turns?: { cut: number; waiting: number; batches?: number; held?: number; early?: number };
   /** 1.3.0: connections handed between the servers of one address (the
    *  `handoff` option), for the calling thread. `servers`: its servers that
    *  are in a group with those of other threads now. `given`: connections
@@ -317,7 +334,9 @@ export interface ServeOptions {
    *  shortest timeout set, between 250 ms and 1 s). */
   idleTimeoutMs?: number;
   /** Max simultaneous connections; accepts beyond this are dropped
-   *  immediately (connection-flood defense). 0 = unlimited (default). */
+   *  immediately (connection-flood defense). 0 = unlimited (default). With
+   *  `http3`, QUIC connections count as well: one over the limit is refused
+   *  (CONNECTION_REFUSED), and a browser goes on over TCP. */
   maxConnections?: number;
   /** Cap on bytes buffered for one connection while they cannot be
    *  dispatched: a handler is running, or the responses already given are
@@ -420,6 +439,8 @@ export interface ServeOptions {
    *  response holds an engine-side copy (~2x body peak for one slow drain,
    *  bounded in time by responseTimeoutMs). Apps serving large payloads to
    *  untrusted clients should set this cap or stream via writeHead()/write().
+   *  On an HTTP/3 connection it is about what was waiting already: the
+   *  connection is closed when it is given more while over the cap.
    *  Feature-detect via probe().capabilities.responseLimits. */
   responseBackpressureLimit?: number;
   /** Cap on a complete (reassembled) WebSocket message; larger messages fail
@@ -526,6 +547,52 @@ export interface ServeOptions {
         /** HPACK dynamic table size offered to the client. Default 4,096. */
         headerTableSize?: number;
       };
+  /** HTTP/3 (RFC 9114) over QUIC. Off by default. `true`, or an object of
+   *  settings. Served beside HTTP/1.1 and HTTP/2 at the same address: they on
+   *  the TCP port, HTTP/3 on the UDP port of the same number, which has to be
+   *  open to clients. Needs `ssl`, with TLS 1.3 allowed, and the binary that
+   *  carries BoringSSL (probe().capabilities.http3). A request arriving over
+   *  HTTP/3 is delivered exactly as an HTTP/1 request is - the same callbacks,
+   *  the same accessors, the same response calls.
+   *
+   *  It is never left out in silence: serve() throws with code
+   *  'MORO_ENGINE_HTTP3_NEEDS_TLS', 'MORO_ENGINE_HTTP3_NEEDS_TLS13' or
+   *  'MORO_ENGINE_HTTP3_UNAVAILABLE' when it cannot be had, and listen() when
+   *  the UDP port is taken. Not served over HTTP/3: 0-RTT, WebSocket upgrades
+   *  (RFC 9220), server push, CONNECT. */
+  http3?:
+    | boolean
+    | {
+        /** Whether HTTP/1.1 and HTTP/2 responses say that HTTP/3 is here
+         *  (Alt-Svc, RFC 7838), which is how a browser learns of it. Default
+         *  true: `h3=":<port>"; ma=86400`. A string is sent as the field's
+         *  value: for a server whose clients see another port than the one it
+         *  listens on. */
+        altSvc?: boolean | string;
+        /** Requests a client may have open at once on a connection. Default 256. */
+        maxConcurrentStreams?: number;
+        /** Receive window of a request, in bytes. Default 1 MiB. */
+        initialWindowSize?: number;
+        /** Receive window of a connection, in bytes. Default 8 MiB. */
+        connectionWindowSize?: number;
+        /** Largest decoded request header list. Default: maxHeadSize. */
+        maxHeaderListSize?: number;
+        /** QPACK dynamic table offered to the client. Default 4,096; 0 for none. */
+        qpackMaxTableCapacity?: number;
+        /** Congestion control for what is sent. Default 'cubic'. */
+        congestionControl?: 'cubic' | 'reno' | 'bbr';
+        /** Handshakes on a thread, of clients that have not shown that they are
+         *  at their address, before new clients have to show it first (QUIC
+         *  Retry): a round trip more for them, and nothing kept or computed
+         *  here for a client that is not there. Those under way count, and for
+         *  a while the ones that came to nothing. Default 256, and at most a
+         *  quarter of maxConnections; 0 for always. */
+        retryThreshold?: number;
+        /** What is asked for as the UDP socket's receive and send buffer, in
+         *  bytes. Default 4 MiB; Linux gives at most net.core.rmem_max and
+         *  net.core.wmem_max. */
+        socketBufferSize?: number;
+      };
   /** WebSocket permessage-deflate (RFC 7692). Off by default.
    *  boolean to enable with defaults, or an options object. */
   wsDeflate?:
@@ -565,8 +632,12 @@ export function serve(callbacks: ServeCallbacks, options?: ServeOptions): number
 export function listen(serverId: number, host: string, port: number): number;
 /** Tear down the server: stop accepting AND close every live connection
  *  (in-flight requests get onAborted). For a graceful shutdown, call
- *  stopListening() first, drain, then close(). */
-export function close(serverId: number): void;
+ *  stopListening() first, drain, then close().
+ *  `callback` (1.4.0, capabilities.closeCallback) is called once everything of
+ *  the server is gone and its ports are free: a moment later, and with HTTP/3
+ *  when the clients have the answers they were given before close(), or after
+ *  three seconds. Wait for it before process.exit(). */
+export function close(serverId: number, callback?: () => void): void;
 /** Stop accepting new connections while existing ones keep being served —
  *  the drain phase of a graceful shutdown. Idempotent. */
 export function stopListening(serverId: number): void;

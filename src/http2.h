@@ -38,13 +38,7 @@
 #include "flat_map.h"
 #include "hpack_tables.h"
 #include "http_parser.h"
-
-// Every call in the body of a function so marked is made in line.
-#if defined(__GNUC__) || defined(__clang__)
-#define MORO_H2_FLATTEN __attribute__((flatten))
-#else
-#define MORO_H2_FLATTEN
-#endif
+#include "request_head.h"
 
 namespace moro {
 namespace engine {
@@ -522,27 +516,6 @@ inline void encodeStatus(std::string& out, int status) {
   out.push_back(static_cast<char>('0' + status % 10));
 }
 
-// A byte of a field name as HTTP/2 writes one (RFC 9113 8.2.1): a token
-// character that is not an uppercase letter.
-inline constexpr std::array<bool, 256> kFieldNameChar = [] {
-  std::array<bool, 256> t{};
-  for (unsigned c = 0; c < 256; ++c) t[c] = kTokenChar[c] && !(c >= 'A' && c <= 'Z');
-  return t;
-}();
-
-// The header names RFC 9113 8.2.2 bars from HTTP/2: they describe an
-// HTTP/1.1 connection. A response carrying one is malformed, so the host
-// drops them from a block written for HTTP/1.
-inline bool isConnectionSpecific(std::string_view lowerName) {
-  switch (lowerName.size()) {
-    case 7: return lowerName == "upgrade";
-    case 10: return lowerName == "connection" || lowerName == "keep-alive";
-    case 16: return lowerName == "proxy-connection";
-    case 17: return lowerName == "transfer-encoding";
-    default: return false;
-  }
-}
-
 // ---------------------------------------------------------------------------
 // Frames
 // ---------------------------------------------------------------------------
@@ -574,24 +547,22 @@ inline uint32_t readU32(const uint8_t* p) {
 // The session
 // ---------------------------------------------------------------------------
 
-struct Settings {
-  // What we advertise (SETTINGS).
+// What we advertise (SETTINGS), on top of the limits of the server itself
+// (HeadLimits; maxHeaderListSize is advertised too).
+struct Settings : HeadLimits {
   uint32_t headerTableSize = 4096;
   uint32_t maxConcurrentStreams = 256;
   uint32_t initialWindowSize = 1u << 20;
   uint32_t maxFrameSize = kMinFrameSize;
-  uint32_t maxHeaderListSize = 64 * 1024;
   // The connection-level receive window, raised from the protocol's 65,535
   // with a WINDOW_UPDATE right after the SETTINGS.
   uint32_t connectionWindow = 8u << 20;
-  // The server's own limits, applied to each request as HTTP/1 applies them.
-  size_t maxBodySize = 10 * 1024 * 1024;
-  size_t maxHeaders = 100;
-  size_t maxUriSize = 0;
-  bool allowNonAsciiTarget = false;
 };
 
-struct Stream {
+// One stream, and the request on it: assembled here and taken by the host at
+// dispatch (RequestHead).
+// (In front of the request: these are what every frame of the stream looks at.)
+struct StreamState {
   uint32_t id = 0;
   int64_t sendWindow = 0;     // what the peer will take on this stream
   int64_t recvWindow = 0;     // what we have told the peer it may send
@@ -600,19 +571,13 @@ struct Stream {
   bool localClosed = false;   // END_STREAM (or a reset) sent
   bool dispatched = false;    // handed to the host
   bool wantDrain = false;     // the host was told to wait for onWritable
-  long long declared = -1;    // the request's Content-Length, -1 when it gave none
+  // Of a request that is still arriving, counted by the session (memory()):
+  // the capacity of `body`, and the storage its head decoded to.
+  size_t bodyHeld = 0;
+  size_t headHeld = 0;
+};
 
-  // The request, assembled here and taken by the host at dispatch.
-  Method method = Method::OTHER;
-  std::string methodStr;
-  std::string path;
-  std::string query;
-  HeaderList headers;
-  size_t headerCount = 0;
-  std::string body;
-  size_t bodyHeld = 0;  // capacity of `body` counted in the session's reserved total
-  bool expectContinue = false;
-
+struct Stream : StreamState, RequestHead {
   // Response bytes flow control is holding back: pending[pendingOff..] is
   // what is still owed. The part already sent stays in front until at least
   // half of the buffer is such a part (Session::flushStream), so a body that
@@ -644,7 +609,7 @@ struct Host {
 
 class Session {
  public:
-  Session(const Settings& local, Host host) : local_(local), host_(host), streams_(16) {
+  Session(const Settings& local, Host host) : local_(local), host_(host), head_(local_), streams_(16) {
     hpack_.setMaxTableSize(local_.headerTableSize);
     connRecvWindow_ = kDefaultWindow;
     calm_ = kCalmBurst;
@@ -690,6 +655,9 @@ class Session {
   size_t held() const { return held_; }
   size_t streamCount() const { return streams_.size(); }
   bool goawaySent() const { return goawaySent_; }
+  // The host's: how many responses of this connection have said that the
+  // server can be had over HTTP/3 as well.
+  uint8_t advertised = 0;
   // Response bytes held back by the peer's flow-control windows, on every
   // stream: what it is owed and has not let the server send.
   size_t heldBytes() const {
@@ -707,12 +675,12 @@ class Session {
   // What the session holds in buffers for its peer, as the server's buffer
   // budget counts it: the storage of the responses waiting on a window (all
   // of it - the part already sent stays allocated until the buffer is
-  // compacted), the room set aside for request bodies still arriving, input
-  // kept unread, and a header block still arriving in CONTINUATION frames.
-  // Four loads when no stream is waiting.
+  // compacted), the heads of requests still arriving and the room set aside
+  // for their bodies, input kept unread, and a header block still arriving in
+  // CONTINUATION frames. Five loads when no stream is waiting.
   size_t memory() const {
     const auto heap = [](const std::string& b) { return b.capacity() >= sizeof(std::string) ? b.capacity() : 0; };
-    size_t n = reserved_ + heap(in_) + heap(hbuf_);
+    size_t n = reserved_ + heads_ + heap(in_) + heap(hbuf_);
     for (const uint32_t id : blocked_) {
       if (const Stream* st = find(id)) n += st->pending.capacity();
     }
@@ -728,9 +696,10 @@ class Session {
   bool moved() const { return moved_; }
   void counted() { moved_ = false; }
 
-  // The request side of that, by content: bodies in flight (the room set
-  // aside for them), input kept unread and a header block still arriving.
-  size_t arriving() const { return reserved_ + (in_.size() - inOff_) + hbuf_.size(); }
+  // The request side of that: requests in flight (their heads, and the room
+  // set aside for their bodies), and by content, input kept unread and a
+  // header block still arriving.
+  size_t arriving() const { return reserved_ + heads_ + (in_.size() - inOff_) + hbuf_.size(); }
 
   // Bytes from the peer. `nowMs` is any monotonic clock; it paces the budget
   // for frames that cost the server work and the peer nothing.
@@ -1180,7 +1149,7 @@ class Session {
       if ((readU32(p + off) & 0x7fffffffu) == id) {
         // A stream that depends on itself (5.3.1): a stream error, but the
         // block must still be decoded to keep the table in step.
-        blockOdd_ |= kOddSelfDependent;
+        head_.odd |= HeadReader::kOddFault;
       }
       off += 5;
     }
@@ -1226,7 +1195,7 @@ class Session {
 
     Stream* st = find(id);
     if (st != nullptr) {  // a second block on an open stream: trailers
-      blockOdd_ = 0;
+      head_.odd = 0;
       bool pseudo = false;
       if (!hpack_.decode(p, n, [&](std::string_view name, std::string_view) {
             if (!name.empty() && name[0] == ':') pseudo = true;
@@ -1234,14 +1203,14 @@ class Session {
         return connectionError(kCompressionError);
       if (st->remoteClosed) return streamError(id, kStreamClosed);
       if (!endStream || pseudo) return streamError(id, kProtocolError);  // 8.1
-      bodyGiven(*st);
+      given(*st);
       return endOfRequest(*st);
     }
 
     if (id <= lastStreamId_) {
       // Closed. One we reset may still have frames in flight, which are
       // ignored; anything else is a peer that lost track (5.1).
-      blockOdd_ = 0;
+      head_.odd = 0;
       if (!hpack_.decode(p, n, [](std::string_view, std::string_view) {}))
         return connectionError(kCompressionError);
       if (!recentlyReset(id)) connectionError(kStreamClosed);
@@ -1250,7 +1219,7 @@ class Session {
     lastStreamId_ = id;
 
     if (goawaySent_ || streams_.size() >= local_.maxConcurrentStreams) {
-      blockOdd_ = 0;
+      head_.odd = 0;
       if (!hpack_.decode(p, n, [](std::string_view, std::string_view) {}))
         return connectionError(kCompressionError);
       if (!goawaySent_) sendRst(id, kRefusedStream);  // safe for the client to retry (8.7)
@@ -1258,54 +1227,18 @@ class Session {
     }
 
     st = open(id);
-    Request rq;
+    HeadReader::Reading rq;
     rq.st = st;
     if (!hpack_.decode(p, n, [&](std::string_view name, std::string_view value) {
-          requestField(rq, name, value);
+          head_.field(rq, name, value);
         })) {
       drop(*st);
       return connectionError(kCompressionError);
     }
-    st->headers.resize(st->headerCount);
-    // What few blocks have, behind one test: a stream made to depend on
-    // itself (onHeaders), and cookie fields to join (requestField).
-    if (const uint8_t odd = blockOdd_; odd != 0) {
-      blockOdd_ = 0;
-      if (odd & kOddSelfDependent) return streamError(id, kProtocolError);
-      joinedCookie(*st, rq.cookieAt);
+    if (const int verdict = head_.finish(*st, rq); verdict != 0) {
+      if (verdict == HeadReader::kMalformedHead) return streamError(id, kProtocolError);
+      return refuse(*st, verdict, endStream);
     }
-
-    // A request is malformed without exactly one :method, :scheme and :path
-    // (8.3.1); CONNECT, which has neither of the last two, is not served.
-    // And :path is never empty: it begins with "/", which its first byte
-    // settles (an empty string's is the terminator), or it is the "*" of a
-    // server-wide OPTIONS (pathIsAsterisk).
-    if ((rq.bad & kMalformed) || !rq.method || !rq.scheme || !rq.path ||
-        (st->path[0] != '/' && !pathIsAsterisk(*st)))
-      return streamError(id, kProtocolError);
-    if (rq.bad != 0) return refuse(*st, 431, endStream);  // too large (malformed was seen to above)
-    if (local_.maxUriSize && st->path.size() + st->query.size() + 1 > local_.maxUriSize)
-      return refuse(*st, 414, endStream);
-    if (rq.contentLength >= 0 && static_cast<uint64_t>(rq.contentLength) > local_.maxBodySize)
-      return refuse(*st, 413, endStream);
-    st->declared = rq.contentLength;
-    if (!rq.sawHost && !rq.authority.empty()) {
-      addHeader(*st, "host", rq.authority);
-    } else if ((rq.authoritySeen && rq.authority.empty()) || (!rq.sawHost && rq.scheme == kSchemeHttp)) {
-      // The authority of a request is never empty: there is no target
-      // without a host (RFC 9110 4.2), and a request with no authority to
-      // convey carries no :authority at all (8.3.1). And an http or https
-      // target always has one, which a client must send, as :authority or
-      // as Host (RFC 9110 7.2): a request with neither is malformed, as an
-      // HTTP/1.1 request without Host is a 400 - and, as there, only once
-      // the limits above have had their say. That holds for OPTIONS * as for
-      // any other target. A scheme of another kind may have no authority at
-      // all and is left as it is. (Looked at here, where a request that
-      // names its authority in :authority alone - nearly every one - has
-      // already been told apart.)
-      return streamError(id, kProtocolError);
-    }
-    st->headers.resize(st->headerCount);
 
     if (endStream) return endOfRequest(*st);
     if (st->expectContinue) {  // the client is waiting to be told to send the body
@@ -1314,286 +1247,19 @@ class Session {
       appendFrameHeader(out_, block.size(), kHeaders, kFlagEndHeaders, id);
       out_.append(block);
     }
+    // A head that waits for its body is held for as long as the client takes
+    // to send it, and can be a thousand times what it was sent as (a byte can
+    // name an entry of the table): it counts. Most requests have no body and
+    // do not come by here.
+    st->headHeld = st->headers.retained() + st->path.capacity() + st->query.capacity();
+    heads_ += st->headHeld;
+    moved_ = true;
     // Room for a small declared body at once; a larger one waits for part
     // of it to arrive (dataBody).
-    if (rq.contentLength > 0 && static_cast<uint64_t>(rq.contentLength) <= kReserveAtOnce)
-      st->body.reserve(static_cast<size_t>(rq.contentLength));
-  }
-
-  // A :path that does not begin with "/". RFC 9113 8.3.1 allows one such
-  // value: "*", exactly, for an OPTIONS request that names no path - the
-  // asterisk-form of HTTP/1 (RFC 9112 3.2.4), under the rule the HTTP/1
-  // parser applies to it. There is no absolute-form here (scheme and
-  // authority travel in pseudo-header fields of their own) and no
-  // authority-form (CONNECT is not served), so everything else - "abc",
-  // "*x", "*?q", "http://host/", a query with no path before it - is
-  // malformed, where HTTP/1 answers 400.
-  static MORO_NOINLINE bool pathIsAsterisk(const Stream& st) {
-    return st.path.size() == 1 && st.path[0] == '*' && st.query.empty() && st.method == Method::OPTIONS;
-  }
-
-  struct Request {
-    Stream* st = nullptr;
-    bool method = false, path = false;
-    uint8_t scheme = 0;     // kSchemeNone until :scheme is seen, then what kind it names
-    bool regular = false;   // a regular field has been seen: no pseudo-header may follow
-    uint8_t bad = 0;        // kMalformed, kTooLarge: one byte, looked at once for every field
-    bool sawHost = false;
-    bool authoritySeen = false;
-    uint8_t cookie = 0;     // cookie fields seen: none, one (in the list, at cookieAt), or more (joined in cookie_)
-    size_t cookieAt = 0;
-    size_t listSize = 0;
-    long long contentLength = -1;
-    std::string authority;
-  };
-
-  enum : uint8_t { kMalformed = 1, kTooLarge = 2 };
-
-  // What :scheme names: http and https, whose requests must name their
-  // authority, or something else.
-  enum : uint8_t { kSchemeNone = 0, kSchemeOther = 1, kSchemeHttp = 2 };
-
-  // "http" or "https", in any case (RFC 3986 3.1). This is asked of every
-  // request, and nearly every request names its scheme by one of the two
-  // entries of the HPACK static table: the value is then that entry's own,
-  // known by where it is, and the test is two comparisons in line. Spelled
-  // out, it is compared four bytes at once (httpSchemeSpelled).
-  static MORO_ALWAYS_INLINE bool isHttpScheme(std::string_view v) {
-    return v.data() == kStaticTable[6].value.data() || v.data() == kStaticTable[7].value.data() ||
-           httpSchemeSpelled(v);
-  }
-
-  static MORO_NOINLINE bool httpSchemeSpelled(std::string_view v) {
-    if (v.size() - 4 > 1) return false;
-    uint32_t word;
-    std::memcpy(&word, v.data(), 4);
-    constexpr uint32_t http = std::endian::native == std::endian::little ? 0x70747468u : 0x68747470u;
-    if ((word | 0x20202020u) != http) return false;
-    return v.size() == 4 || (v[4] | 0x20) == 's';
-  }
-
-  // In line wherever it is called, and the list's own add() in line in it:
-  // two of the calls are made for every request, and as functions of their
-  // own each cost more than its body.
-  static MORO_ALWAYS_INLINE MORO_H2_FLATTEN void addHeader(Stream& st, std::string_view name,
-                                                           std::string_view value) {
-    if (st.headerCount == 0) st.headers.clear();
-    st.headers.add(name, value);
-    st.headerCount++;
-  }
-
-  // More than one cookie field came, and the field the first of them became
-  // (number `at` of the request's) is given the joined value. The list keeps
-  // its text behind offsets and a field of it cannot be changed, so that
-  // field and the ones after it are taken out and put back. Out of line:
-  // most requests carry one cookie field or none, and pay one test for this.
-  MORO_NOINLINE void joinedCookie(Stream& st, size_t at) {
-    std::string later;  // the fields behind the cookie: names and values end to end
-    std::vector<std::pair<size_t, size_t>> lengths;
-    for (size_t i = at + 1; i < st.headerCount; i++) {
-      const Header h = st.headers[i];
-      lengths.emplace_back(h.name.size(), h.value.size());
-      later.append(h.name);
-      later.append(h.value);
+    if (st->declared > 0 && static_cast<uint64_t>(st->declared) <= kReserveAtOnce) {
+      st->body.reserve(static_cast<size_t>(st->declared));
+      countBody(*st);
     }
-    st.headers.resize(at);
-    st.headerCount = at;
-    addHeader(st, "cookie", cookie_);
-    size_t off = 0;
-    for (const auto& [nameLen, valueLen] : lengths) {
-      addHeader(st, std::string_view(later.data() + off, nameLen),
-                std::string_view(later.data() + off + nameLen, valueLen));
-      off += nameLen + valueLen;
-    }
-    if (cookie_.capacity() > 16384) std::string().swap(cookie_);
-  }
-
-  // One decoded field of a request head (RFC 9113 8.2, 8.3).
-  void requestField(Request& rq, std::string_view name, std::string_view value) {
-    Stream& st = *rq.st;
-    rq.listSize += name.size() + value.size() + 32;
-    if (rq.listSize > local_.maxHeaderListSize) rq.bad |= kTooLarge;
-    if (rq.bad != 0) return;  // still decoded, no longer kept
-    if (name.empty()) {
-      rq.bad |= kMalformed;
-      return;
-    }
-    // Field values carry no NUL, CR or LF, and no surrounding whitespace
-    // (8.2.1): what would split a line once this is forwarded as HTTP/1. The
-    // other control bytes are refused with them (RFC 9110 5.5), as the
-    // HTTP/1 parser refuses them: a request reaches a handler with the same
-    // bytes ruled out whichever protocol carried it.
-    if (!validValueBytes(reinterpret_cast<const unsigned char*>(value.data()), value.size())) {
-      rq.bad |= kMalformed;
-      return;
-    }
-    if (!value.empty() && (value.front() == ' ' || value.front() == '\t' || value.back() == ' ' ||
-                           value.back() == '\t')) {
-      rq.bad |= kMalformed;
-      return;
-    }
-    if (name[0] == ':') {
-      if (rq.regular) {
-        rq.bad |= kMalformed;
-        return;
-      }
-      if (name == ":method") {
-        // Once, not empty, and no longer than the method token HTTP/1 takes
-        // for a method at all (HttpParser::kMaxMethodLen, answered 501
-        // there): one unsigned comparison for the two bounds.
-        if (rq.method || value.size() - 1 >= HttpParser::kMaxMethodLen) {
-          rq.bad |= kMalformed;
-          return;
-        }
-        for (const char ch : value) {
-          if (!isTokenChar(static_cast<unsigned char>(ch))) {
-            rq.bad |= kMalformed;
-            return;
-          }
-        }
-        rq.method = true;
-        st.method = methodFrom(value);
-        if (st.method == Method::OTHER) st.methodStr.assign(value);
-        if (value == "CONNECT") rq.bad |= kMalformed;
-      } else if (name == ":path") {
-        if (rq.path) {
-          rq.bad |= kMalformed;
-          return;
-        }
-        rq.path = true;
-        for (const char ch : value) {  // the request-target hygiene of the HTTP/1 parser
-          const unsigned char u = static_cast<unsigned char>(ch);
-          if (u <= 0x20 || u == 0x7f || (u > 0x7f && !local_.allowNonAsciiTarget)) {
-            rq.bad |= kMalformed;
-            return;
-          }
-        }
-        const size_t q = value.find('?');
-        if (q == std::string_view::npos) {
-          st.path.assign(value);
-          st.query.clear();
-        } else {
-          st.path.assign(value.data(), q);
-          st.query.assign(value.data() + q + 1, value.size() - q - 1);
-        }
-      } else if (name == ":scheme") {
-        if (rq.scheme) {
-          rq.bad |= kMalformed;
-          return;
-        }
-        rq.scheme = isHttpScheme(value) ? kSchemeHttp : kSchemeOther;
-      } else if (name == ":authority") {
-        // Once (8.3), and of the shape the HTTP/1 parser asks of Host: it is
-        // what the application reads as the host. (Never empty either: that
-        // is settled with the rest of the authority, once the block is
-        // complete - headerBlock.)
-        if (rq.authoritySeen || !validHostValue(value)) {
-          rq.bad |= kMalformed;
-          return;
-        }
-        rq.authoritySeen = true;
-        rq.authority.assign(value);
-      } else {
-        rq.bad |= kMalformed;  // a response pseudo-header, or one that does not exist
-      }
-      return;
-    }
-    rq.regular = true;
-    std::string_view stored = value;  // what the host is given for this field
-    // Names are lowercase tokens (8.2.1); an uppercase letter is a token
-    // character, so it is checked for separately.
-    for (const char ch : name) {
-      if (!kFieldNameChar[static_cast<unsigned char>(ch)]) {
-        rq.bad |= kMalformed;
-        return;
-      }
-    }
-    if (isConnectionSpecific(name)) {
-      rq.bad |= kMalformed;
-      return;
-    }
-    switch (name.size()) {
-      case 2:
-        if (name == "te" && value != "trailers") {
-          rq.bad |= kMalformed;
-          return;
-        }
-        break;
-      case 4:
-        if (name == "host") {
-          // One Host line, holding a host (RFC 9112 3.2, as on HTTP/1) - and
-          // not an empty one, for the reason :authority may not be.
-          if (rq.sawHost || value.empty() || !validHostValue(value)) {
-            rq.bad |= kMalformed;
-            return;
-          }
-          rq.sawHost = true;
-          // With :authority present a server must not use Host (RFC 9113
-          // 8.3.1): the line stays where the client put it and holds the
-          // :authority value. Pseudo-header fields precede regular ones
-          // (8.3), so :authority, if the request has one, is already known.
-          if (!rq.authority.empty()) stored = rq.authority;
-        }
-        break;
-      case 6:
-        // (By first letter: "accept" is in nearly every request and is
-        // neither, and is not compared with both.)
-        if (name[0] == 'e') {
-          if (name == "expect" && iequals(value, "100-continue")) st.expectContinue = true;
-        } else if (name[0] == 'c' && name == "cookie") {
-          // A client may send each cookie pair as a field of its own, which
-          // compresses better (8.2.3). They are one field to anything that
-          // reads HTTP. The first is added to the request like any other
-          // field; the ones behind it are joined to its value with "; ", and
-          // the field is given the whole once the block is complete
-          // (headerBlock, joinedCookie). Left as several, a framework that
-          // folds repeated fields with ", " would hand its application
-          // cookie values that are not the ones sent.
-          if (rq.cookie != 0) {
-            if (!value.empty()) {
-              if (rq.cookie == 1) {
-                cookie_.assign(st.headers[rq.cookieAt].value);
-                rq.cookie = 2;
-                blockOdd_ |= kOddCookies;
-              }
-              if (!cookie_.empty()) cookie_ += "; ";
-              cookie_ += value;
-            }
-            return;
-          }
-          rq.cookie = 1;
-          rq.cookieAt = st.headerCount;
-        }
-        break;
-      case 14:
-        if (name == "content-length") {
-          long long v = 0;
-          if (value.empty() || value.size() > 18) {
-            rq.bad |= kMalformed;
-            return;
-          }
-          for (const char ch : value) {
-            if (ch < '0' || ch > '9') {
-              rq.bad |= kMalformed;
-              return;
-            }
-            v = v * 10 + (ch - '0');
-          }
-          if (rq.contentLength >= 0 && rq.contentLength != v) {
-            rq.bad |= kMalformed;
-            return;
-          }
-          rq.contentLength = v;
-        }
-        break;
-      default:
-        break;
-    }
-    if (st.headerCount >= local_.maxHeaders) {
-      rq.bad |= kTooLarge;
-      return;
-    }
-    addHeader(st, name, stored);
   }
 
   // ---- DATA ----
@@ -1718,6 +1384,9 @@ class Session {
       }
     }
     if (target > cap) st.body.reserve(target);
+    countBody(st);
+  }
+  void countBody(Stream& st) {
     reserved_ += st.body.capacity() - st.bodyHeld;
     st.bodyHeld = st.body.capacity();
     moved_ = true;
@@ -1728,7 +1397,7 @@ class Session {
     st.recvUnacked += len;
     creditStream(st, endStream);
     if (endStream) {
-      bodyGiven(st);
+      given(st);
       return endOfRequest(st);  // credits the connection once the host has the request
     }
     creditConnection();  // may give streams up, this one among them: `st` is not used after it
@@ -1815,18 +1484,19 @@ class Session {
     }
   }
 
-  // END_STREAM on a request: check the declared length, hand it to the host.
-  // A body is complete and about to be the host's: what was set aside for it
-  // no longer counts. (Where a body ends - a request without one, which is
-  // most requests, has nothing set aside and does not come by here.)
-  void bodyGiven(Stream& st) {
-    if (st.bodyHeld != 0) {
-      reserved_ -= st.bodyHeld;
-      st.bodyHeld = 0;
-      moved_ = true;
-    }
+  // A request with a body is complete and about to be the host's, or has been
+  // given up: what it holds no longer counts here. (Where a body ends - a
+  // request without one, which is most requests, was not counted and does not
+  // come by here.)
+  void given(Stream& st) {
+    if (st.bodyHeld + st.headHeld == 0) return;
+    reserved_ -= st.bodyHeld;
+    heads_ -= st.headHeld;
+    st.bodyHeld = st.headHeld = 0;
+    moved_ = true;
   }
 
+  // END_STREAM on a request: check the declared length, hand it to the host.
   void endOfRequest(Stream& st) {
     st.remoteClosed = true;
     if (st.declared >= 0 && static_cast<uint64_t>(st.declared) != st.body.size())
@@ -2090,11 +1760,7 @@ class Session {
     }
     if (!st.dispatched) {
       buffered_ -= std::min(buffered_, st.body.size());
-      if (st.bodyHeld != 0) {
-        reserved_ -= st.bodyHeld;
-        st.bodyHeld = 0;
-        moved_ = true;
-      }
+      given(st);
     }
     if (st.blocked) unblock(st.id);
     streams_.erase(st.id);
@@ -2109,6 +1775,13 @@ class Session {
     st.headerCount = 0;
     st.body.clear();
     if (st.body.capacity() > 16384) st.body.shrink_to_fit();
+    // (With the head of an ordinary request, not of the largest it had: there
+    // is a pool of these for every connection.)
+    if (st.headers.retained() > 16384) [[unlikely]] HeaderList().swap(st.headers);
+    if (st.path.capacity() + st.query.capacity() > 16384) [[unlikely]] {
+      std::string().swap(st.path);
+      std::string().swap(st.query);
+    }
     st.expectContinue = false;
     st.pending.clear();
     st.pendingOff = 0;
@@ -2146,6 +1819,7 @@ class Session {
 
   Settings local_;
   Host host_;
+  HeadReader head_;
   HpackDecoder hpack_;
   std::string out_;
   std::string in_;  // a frame split across reads, or input kept while paused
@@ -2176,8 +1850,8 @@ class Session {
   uint32_t connRecvUnacked_ = 0;
   size_t buffered_ = 0;  // request body bytes held for requests not yet dispatched
   size_t reserved_ = 0;  // ...and the capacity set aside for them (roomFor)
+  size_t heads_ = 0;     // the heads of requests whose bodies are still arriving, by storage
   bool moved_ = false;   // a figure of memory() changed since counted()
-  std::string cookie_;   // the cookie fields of the header block being decoded, joined
   uint64_t heldSent_ = 0;  // see heldSent()
 
   FlatMap<Stream*> streams_;
@@ -2191,8 +1865,6 @@ class Session {
   uint32_t contStream_ = 0;
   uint32_t contFrames_ = 0;
   bool contEndStream_ = false;
-  enum : uint8_t { kOddSelfDependent = 1, kOddCookies = 2 };
-  uint8_t blockOdd_ = 0;  // what the header block being taken in has that few have (headerBlock)
   std::string hbuf_;
 
   uint32_t recentReset_[kRecentResets] = {};

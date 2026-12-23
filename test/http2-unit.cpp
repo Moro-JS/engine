@@ -2306,6 +2306,70 @@ static void sessionReservedBodies() {
   (void)whole;
 }
 
+// The heads of requests that wait for their bodies count for what they decode
+// to, and so does the room a small body is given at once; and neither is kept
+// for the next requests of the connection.
+static void sessionHeldHeads() {
+  const auto literal = [](const std::string& s) {  // a string of an HPACK literal, plain
+    std::string out;
+    size_t n = s.size();
+    if (n < 127) {
+      out.push_back(static_cast<char>(n));
+    } else {
+      out.push_back('\x7f');
+      for (n -= 127; n >= 128; n >>= 7) out.push_back(static_cast<char>((n & 127) | 128));
+      out.push_back(static_cast<char>(n));
+    }
+    return out + s;
+  };
+  Settings s;
+  s.maxHeaders = 1000;
+  for (const bool dispatched : {false, true}) {
+    Harness h(s);
+    h.open();
+    const Fields post{{":method", "POST"}, {":scheme", "http"}, {":authority", "example.test"}, {":path", "/up"}};
+    // The first head leaves an entry of 3,900 bytes in the table; each of the
+    // others names it fifteen times.
+    h.hold = true;
+    h.feed(frame(kHeaders, kFlagEndHeaders | kFlagEndStream, 1, head(post) + "\x40" + literal("x-long") + literal(std::string(3900, 'v'))));
+    h.answer(*h.heldStreams[0]);
+    h.take();
+    h.heldStreams.clear();
+    h.requests.clear();
+    CHECK(h.session->memory() < 4096);
+    const size_t before = gLiveBytes;
+    const std::string many = head(post) + std::string(15, '\xbe');
+    CHECK(many.size() < 100);
+    for (uint32_t i = 1; i <= 100; i++) h.feed(frame(kHeaders, kFlagEndHeaders, 1 + 2 * i, many));
+    CHECK(!h.session->dead() && h.session->streamCount() == 100);
+    CHECK(h.session->memory() > 100 * 15 * 3900 && h.session->arriving() > 100 * 15 * 3900);
+    CHECK(h.session->memory() + 256 * 1024 > gLiveBytes - before);
+    CHECK(h.session->moved());
+    h.hold = dispatched;
+    for (uint32_t i = 1; i <= 100; i++) {
+      if (dispatched) h.feed(frame(kData, kFlagEndStream, 1 + 2 * i, "x"));
+      else h.feed(frame(kRstStream, 0, 1 + 2 * i, u32(kCancel)));
+    }
+    CHECK(h.session->memory() < 4096 && h.session->arriving() == 0);
+    if (dispatched) {
+      CHECK(h.requests.size() == 100 && h.requests[7].headers.size() == 16);
+      for (Stream* st : h.heldStreams) h.answer(*st);
+      h.take();
+    }
+    CHECK(h.session->streamCount() == 0);
+    h.requests.clear();
+    h.requests.shrink_to_fit();
+    CHECK(gLiveBytes - before < 512 * 1024);
+    // Sixty kilobytes that are only announced.
+    Fields small = post;
+    small.emplace_back("content-length", "60000");
+    for (uint32_t i = 101; i <= 120; i++) h.feed(frame(kHeaders, kFlagEndHeaders, 1 + 2 * i, head(small)));
+    CHECK(h.session->memory() >= 20 * 60000 && h.session->arriving() >= 20 * 60000 && h.session->arriving() < 20 * 65000);
+    for (uint32_t i = 101; i <= 120; i++) h.feed(frame(kRstStream, 0, 1 + 2 * i, u32(kCancel)));
+    CHECK(h.session->arriving() == 0 && !h.session->dead());
+  }
+}
+
 // Cookie fields are one field to the application (RFC 9113 8.2.3), and an
 // authority is never empty.
 static void sessionCookieAndAuthority() {
@@ -2406,6 +2470,7 @@ int main(int argc, char** argv) {
   sessionHostEndsInWritable();
   sessionWindowUpdateBudget();
   sessionReservedBodies();
+  sessionHeldHeads();
   sessionCookieAndAuthority();
 
   if (failures) {

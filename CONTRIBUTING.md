@@ -9,15 +9,21 @@ This engine is **100% Moro-authored, MIT-licensed code**. Keep it that way:
   function, not a table, not a macro.
 - **Protocol code cites RFCs.** A PR adding parser or protocol behavior must
   reference the governing spec section (RFC 9110/9112 for HTTP/1.1
-  semantics/syntax, RFC 6455 for WebSocket) in its description or comments.
+  semantics/syntax, RFC 9113 for HTTP/2, RFC 9114/9204 for HTTP/3 and QPACK,
+  RFC 6455 for WebSocket) in its description or comments.
 - Test corpora and conformance suites (Autobahn, h1spec-style cases) are data,
   not code — using them is encouraged.
 
-- **TLS is the one thing not written here.** The engine links a TLS library
-  and never implements one: the OpenSSL of the running node, or BoringSSL,
-  which is fetched at build time at a pinned commit (`tools/boringssl.json`)
-  and linked into the binary that carries it. None of BoringSSL's source is
-  committed to this repository, and none of it is to be copied into `src/`.
+- **Two things are not written here: TLS, and QUIC.** The engine links a TLS
+  library and never implements one: the OpenSSL of the running node, or
+  BoringSSL, which is fetched at build time at a pinned commit
+  (`tools/boringssl.json`) and linked into the binary that carries it. Into the
+  same binary goes ngtcp2 (`tools/ngtcp2.json`), the QUIC transport under
+  HTTP/3: packet protection, loss recovery, congestion control. Both are code
+  whose mistakes are found by the number of people running it. None of their
+  source is committed to this repository, and none of it is to be copied into
+  `src/`; everything above and below them - the sockets, the timers, HTTP/3,
+  QPACK - is written here like the rest.
 
 This keeps the codebase genuinely original, MIT-licensable, and auditable.
 
@@ -38,13 +44,13 @@ node tools/build.mjs --all    # all supported ABIs
 node test/smoke.mjs           # load + probe the built binaries
 ```
 
-Each ABI builds two binaries: one carrying BoringSSL and one linked to node's
-OpenSSL ([docs/TLS.md](docs/TLS.md)). The first needs `git` and `cmake` 3.22+
-on the machine (`ninja` is used when present; on Windows also `nasm`); the
-static libraries are built once per snapshot and cached in `build/boringssl/`.
-`--tls=openssl` builds only the second and needs none of that.
-`npm run test:suites` runs everything against the BoringSSL binary and the
-TLS and HTTP/2 suites again against the OpenSSL one.
+Each ABI builds two binaries: one carrying BoringSSL and ngtcp2 and one linked
+to node's OpenSSL, without HTTP/3 ([docs/TLS.md](docs/TLS.md)). The first needs
+`git` and `cmake` 3.22+ on the machine (`ninja` is used when present; on Windows
+also `nasm`); the static libraries are built once per version and cached in
+`build/boringssl/` and `build/ngtcp2/`. `--tls=openssl` builds only the second
+and needs none of that. `npm run test:suites` runs everything against the
+BoringSSL binary and the TLS and HTTP/2 suites again against the OpenSSL one.
 
 New Node ABI runbook: add one line to `TARGETS` in `tools/build.mjs`, add one
 entry to `TRAINING_NODES` in `tools/pgo.mjs` (the Node.js release the new ABI's
@@ -66,9 +72,10 @@ node tools/release.mjs patch      # or minor / major / an explicit version (1.2.
 ```
 
 The script refuses to run without the note and its index line, and refuses
-when the pinned BoringSSL is stale (upstream has a newer snapshot and the
-pinned one is over 21 days old: `node tools/boringssl.mjs roll`, rebuild,
-`npm test`, commit, then release). It bumps the
+when a pinned library is stale (upstream has a newer BoringSSL and the pinned
+one is over 21 days old: `node tools/boringssl.mjs roll`, rebuild, `npm test`,
+commit, then release; the same for ngtcp2 at 60 days with
+`node tools/ngtcp2.mjs roll`). It bumps the
 version everywhere it lives, commits `chore: release vX.Y.Z`, tags and
 pushes. Drafting the GitHub Release for that tag with the note as its body
 and clicking Publish starts the CI build and the npm publish; nothing

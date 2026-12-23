@@ -47,7 +47,8 @@ struct BufferBudget {
   // the thread's connections to read.
   size_t sockets = SIZE_MAX;     // the thread's share
   uint32_t roomy = UINT32_MAX;   // the connections that fit in it with the system's receive buffer each
-  uint32_t conns = 0;            // open connections of the thread's servers
+  uint32_t conns = 0;            // open connections of the thread's servers, each a socket
+  uint32_t quic = 0;             // ...and those over QUIC, which have none
   uint64_t resized = 0;          // times a connection's receive buffer was set for it
   size_t fresh = 0;              // what accepted connections brought with them and have not had read yet
   uint64_t refused = 0;          // connections closed at accept for what they brought
@@ -73,6 +74,7 @@ struct ThreadState {
   uint32_t serverIdCounter = 0;
   bool uringHookRegistered = false;
   bool epollHookRegistered = false;
+  bool quicHookRegistered = false;
   std::string headerBlock;
   bool headerBlockInUse = false;
   std::string byteScratch;

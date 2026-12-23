@@ -153,7 +153,7 @@ export function fetchSource(pin = readPin()) {
 
 // ---- build -----------------------------------------------------------------
 
-function has(bin, args = ['--version']) {
+export function has(bin, args = ['--version']) {
   try {
     execFileSync(bin, args, { stdio: 'ignore' });
     return true;
@@ -162,7 +162,7 @@ function has(bin, args = ['--version']) {
   }
 }
 
-function libcTag() {
+export function libcTag() {
   if (platform !== 'linux') return '';
   return existsSync('/etc/alpine-release') ? '-musl' : '-gnu';
 }
@@ -214,7 +214,7 @@ function isGcc(cxx) {
 // One line that names the compiler a build log came from: its version and,
 // for GCC, the instruction set it compiles for when no -march is given (what
 // its vectoriser may use, and so which of its warnings can fire).
-function describeCompiler(cxx) {
+export function describeCompiler(cxx) {
   const text = (args) => {
     try {
       return execFileSync(cxx ?? 'c++', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
@@ -232,7 +232,7 @@ function describeCompiler(cxx) {
 
 // The C compiler that goes with a C++ compiler: clang++-18 -> clang-18,
 // g++ -> gcc, /opt/homebrew/opt/llvm/bin/clang++ -> .../clang.
-function cCompilerFor(cxx) {
+export function cCompilerFor(cxx) {
   const cc = cxx.replace(/clang\+\+/, 'clang').replace(/g\+\+/, 'gcc');
   return cc === cxx ? null : cc;
 }
@@ -380,28 +380,30 @@ export function ensureBoringSsl({ arch, cxx = null, lto = false, pgo = '', pgoDi
 export function prelinkBoringSsl({ arch, cxx, profile }) {
   const plain = ensureBoringSsl({ arch, cxx, lto: true });
   const tuned = ensureBoringSsl({ arch, cxx, lto: true, pgo: 'use', pgoProfile: profile });
-  const dir = dirname(tuned.libs[0]);
-  const archive = join(dir, 'libmoro-boringssl.a');
-  if (!existsSync(archive)) {
-    const object = join(dir, 'moro-boringssl.o');
-    const [ssl, crypto] = [tuned.libs[0], plain.libs[1]];
-    const args = ['-r', '-nostdlib', '-flto', '-O3', '-o', object];
-    if (platform === 'darwin') {
-      const sdk = execFileSync('xcrun', ['--show-sdk-path'], { encoding: 'utf8' }).trim();
-      // -keep_private_externs: the library's symbols are hidden, and ld -r
-      // would otherwise make them local to the object.
-      args.push('-target', `${arch === 'arm64' ? 'arm64' : 'x86_64'}-apple-macos12`, '-isysroot', sdk, '-Wl,-keep_private_externs', '-Wl,-all_load', ssl, crypto);
-    } else {
-      args.push('-fuse-ld=lld', '-ffunction-sections', '-fdata-sections', '-Wl,--whole-archive', ssl, crypto, '-Wl,--no-whole-archive');
-    }
-    console.log(`  boringssl: libssl from the profile, linked with libcrypto -> ${archive}`);
-    execFileSync(cxx, args, { stdio: 'inherit' });
-    // An archive again, so that what applies to archives applies to it
-    // (-Wl,--exclude-libs,ALL keeps its symbols out of the dynamic table).
-    execFileSync(llvmTool(cxx, 'llvm-ar'), ['rcs', archive, object], { stdio: 'inherit' });
-    rmSync(object);
-  }
+  const archive = join(dirname(tuned.libs[0]), 'libmoro-boringssl.a');
+  prelink({ arch, cxx, libs: [tuned.libs[0], plain.libs[1]], archive, what: 'boringssl: libssl from the profile, linked with libcrypto' });
   return { ...plain, libs: [archive] };
+}
+
+/** Static libraries of LTO bitcode made into one of native code (see above). */
+export function prelink({ arch, cxx, libs, archive, what }) {
+  if (existsSync(archive)) return;
+  const object = `${archive}.o`;
+  const args = ['-r', '-nostdlib', '-flto', '-O3', '-o', object];
+  if (platform === 'darwin') {
+    const sdk = execFileSync('xcrun', ['--show-sdk-path'], { encoding: 'utf8' }).trim();
+    // -keep_private_externs: the library's symbols are hidden, and ld -r
+    // would otherwise make them local to the object.
+    args.push('-target', `${arch === 'arm64' ? 'arm64' : 'x86_64'}-apple-macos12`, '-isysroot', sdk, '-Wl,-keep_private_externs', '-Wl,-all_load', ...libs);
+  } else {
+    args.push('-fuse-ld=lld', '-ffunction-sections', '-fdata-sections', '-Wl,--whole-archive', ...libs, '-Wl,--no-whole-archive');
+  }
+  console.log(`  ${what} -> ${archive}`);
+  execFileSync(cxx, args, { stdio: 'inherit' });
+  // An archive again, so that what applies to archives applies to it
+  // (-Wl,--exclude-libs,ALL keeps its symbols out of the dynamic table).
+  execFileSync(llvmTool(cxx, 'llvm-ar'), ['rcs', archive, object], { stdio: 'inherit' });
+  rmSync(object);
 }
 
 // ---- the release note of a roll --------------------------------------------
@@ -454,14 +456,14 @@ weeks, whether or not anyone announced it. Updating is \`npm update @morojs/engi
 
 // ---- CLI -------------------------------------------------------------------
 
-function flag(argv, name, fallback = null) {
+export function flag(argv, name, fallback = null) {
   const hit = argv.find(a => a === `--${name}` || a.startsWith(`--${name}=`));
   if (!hit) return fallback;
   return hit.includes('=') ? hit.slice(hit.indexOf('=') + 1) : true;
 }
 
 // `key=value` lines for a workflow step's outputs, when run inside one.
-function output(pairs) {
+export function output(pairs) {
   if (!process.env.GITHUB_OUTPUT) return;
   appendFileSync(process.env.GITHUB_OUTPUT, Object.entries(pairs).map(([k, v]) => `${k}=${v}\n`).join(''));
 }

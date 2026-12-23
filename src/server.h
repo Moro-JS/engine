@@ -44,11 +44,15 @@
 
 #include "http2.h"
 #include "http_parser.h"
+#if defined(MORO_HTTP3)
+#include "quic.h"
+#endif
 #include "response_template.h"
 #include "shrink.h"
 #include "text.h"
 #include "thread_state.h"
 #include "tls.h"
+#include "turn_batch.h"
 #include "websocket.h"
 #include "ws_deflate.h"
 
@@ -61,7 +65,8 @@ namespace engine {
 // lives on the caller (one per Server, which is one per loop thread): a
 // thread_local in a dlopen'd addon is a __tls_get_addr call per access, and
 // this ran on every response.
-inline void refreshHttpDateLine(std::string& cached, time_t& cachedAt) {
+// True when it was made anew.
+inline bool refreshHttpDateLine(std::string& cached, time_t& cachedAt) {
   time_t now = time(nullptr);
   if (now != cachedAt || cached.empty()) {
     char buf[48];
@@ -75,7 +80,9 @@ inline void refreshHttpDateLine(std::string& cached, time_t& cachedAt) {
     strftime(buf, sizeof(buf), "Date: %a, %d %b %Y %H:%M:%S GMT\r\n", &gmt);
     cached.assign(buf);
     cachedAt = now;
+    return true;
   }
+  return false;
 }
 
 // Append v in decimal - digits written backwards into a stack buffer, one
@@ -251,6 +258,7 @@ struct EpollConn {
   int peerCpu;          // SO_INCOMING_CPU: the CPU the peer's packets arrive on (-1 unknown); see EpollLoop::serve
   uint32_t reads;       // recv() calls that returned data; peerCpu is re-read every 1024
   int writeError;       // a hard send() error (negative errno) epollFlush met; epollCompleteWrites tears the connection down for it (clean stack)
+  uint32_t heldAt;      // where the write held for it is while a batch is served (EpollLoop, "Batches"); 0: none is
 };
 #endif
 
@@ -516,7 +524,8 @@ struct Connection {
   TlsSession* tls = nullptr;
 
   // HTTP/2 (http2.h, Server "HTTP/2" section). `proto` is settled by a
-  // connection's first bytes or by ALPN: 0 undecided, 1 HTTP/1, 2 HTTP/2. A
+  // connection's first bytes or by ALPN: 0 undecided, 1 HTTP/1, 2 HTTP/2
+  // (3 is HTTP/3, on a Connection that is made for a QUIC connection). A
   // connection speaking HTTP/2 owns a session, and each request on it is
   // surfaced on a Connection of its own - h2Parent set, no socket, no parser
   // in use - that carries the request snapshot and the response state, so
@@ -526,6 +535,10 @@ struct Connection {
   h2::Session* h2 = nullptr;         // (the connection) its session
   Connection* h2Parent = nullptr;    // (a request) the connection it arrived on
   h2::Stream* h2s = nullptr;         // (a request) its stream, while it has one
+  // HTTP/3 (quic.h, http3.h, Server "HTTP/3" section), as h2 and h2s: the
+  // connection's quic::Conn, a request's h3::Stream. A Connection that stands
+  // for a QUIC connection has no socket and is not in Server::conns_.
+  void* h3 = nullptr;
   uint32_t h2Gen = 0;                // (a request) the batch call it was delivered in
   bool h2Bye = false;                // (the connection) the closing frames were sent, or are pointless
   // (the connection) The slow-read defense for response bytes the session
@@ -716,7 +729,19 @@ class Server {
   // An invalid handshake is surfaced to JS like any other request.
   // probe().connections, for this server: the connections it holds, and how
   // many of them are at rest.
-  size_t openConnections() const { return conns_.size(); }
+  size_t openConnections() const { return conns_.size() + quicConnections(); }
+  // Whether maxConnections leaves room for one more over TCP. QUIC handshakes
+  // of clients that have not shown that they are at their address do not take
+  // any of it: they are to QUIC what a SYN that nobody acknowledged is to TCP,
+  // and anybody can send them in anybody's name.
+  bool tcpFull() const { return limits_.maxConnections != 0 && tcpTaken() >= limits_.maxConnections; }
+  size_t tcpTaken() const {
+    size_t taken = openConnections();
+#if defined(MORO_HTTP3)
+    if (h3_ != nullptr) taken -= h3_->unprovenConnections();
+#endif
+    return taken;
+  }
   // "Handing connections over": whether this server is in a group, and what
   // it has given to and taken from the others of it.
   bool handGrouped() const {
@@ -752,15 +777,28 @@ class Server {
     return 0;
 #endif
   }
-  static void sliceStats(uint64_t& cut, size_t& waiting) {
-    cut = 0;
-    waiting = 0;
+  // And the batches its turns were served in (EpollLoop, "Batches"): how
+  // many, the writes held in them, and the times those went before the batch
+  // was done because their time was up.
+  struct TurnStats {
+    uint64_t cut = 0;
+    size_t waiting = 0;
+    uint64_t batches = 0;
+    uint64_t held = 0;
+    uint64_t early = 0;
+  };
+  static TurnStats turnStats() {
+    TurnStats t;
 #if defined(__linux__)
     if (const EpollLoop* ep = EpollLoop::slot()) {
-      cut = ep->sliceCuts;
-      waiting = ep->waiting();
+      t.cut = ep->sliceCuts;
+      t.waiting = ep->waiting();
+      t.batches = ep->batchCount;
+      t.held = ep->batchHeld;
+      t.early = ep->batchEarly;
     }
 #endif
+    return t;
   }
   void setWsAutoUpgrade(bool on) { wsAutoUpgrade_ = on; }
   bool wsAutoUpgrade() const { return wsAutoUpgrade_; }
@@ -796,6 +834,20 @@ class Server {
     tlsEnabled_ = tlsCtx_.valid();
   }
   bool tlsEnabled() const { return tlsEnabled_; }
+#if defined(MORO_HTTP3)
+  // The same for HTTP/3: a context of its own, made from the same options
+  // (SslConfig::quic).
+  void adoptQuicTls(TlsContext&& tctx) {
+    if (h3_ != nullptr) h3_->updateTls(std::move(tctx));
+    else h3Tls_ = std::move(tctx);
+  }
+#endif
+  bool http3Enabled() const { return limits_.http3.enabled; }
+#if defined(MORO_HTTP3) && defined(MORO_ENGINE_TEST_FAULTS)
+  quic::Endpoint* testEndpoint() { return h3_; }
+#endif
+  // Whether it was the UDP side that made listen() fail.
+  bool udpRefused() const { return udpRefused_; }
   // The live context (updateSsl reads ticket keys / ALPN policy to carry over).
   const TlsContext& tls() const { return tlsCtx_; }
 
@@ -803,6 +855,12 @@ class Server {
   int listen(const char* host, int port, int* uvErr = nullptr) {
     auto fail = [&](int code) {
       if (uvErr) *uvErr = code;
+#if defined(MORO_HTTP3)
+      if (h3_ != nullptr && !h3_->isOpen()) {  // no more than the port was taken: it is given back
+        delete h3_;
+        h3_ = nullptr;
+      }
+#endif
       return 0;
     };
     // One listener per server, for its whole life: a second listen(), or one
@@ -812,6 +870,7 @@ class Server {
     // set up a second one over the first: the watcher of the first
     // initialised again while libuv still holds it, its completions counted
     // against the second.
+    udpRefused_ = false;
     if (listenUp_ || listenerClosed_ || closeRequested_) return fail(UV_EINVAL);
     // uv_ip4_addr/uv_ip6_addr parse numeric addresses only, not hostnames. Map the common names callers pass (Node's default host is 'localhost') to their loopback address; an empty host binds all interfaces.
     std::string h = host ? host : "";
@@ -828,6 +887,23 @@ class Server {
         uv_ip6_addr(h.c_str(), port, reinterpret_cast<sockaddr_in6*>(&addr)) != 0) {
       return fail(UV_EINVAL);
     }
+#if defined(MORO_HTTP3)
+    if (port == 0 && limits_.http3.enabled) {
+      const uint16_t any = portFreeOnBoth(reinterpret_cast<const sockaddr*>(&addr));
+      if (addr.ss_family == AF_INET6) reinterpret_cast<sockaddr_in6*>(&addr)->sin6_port = any;
+      else reinterpret_cast<sockaddr_in*>(&addr)->sin_port = any;
+    }
+    // The UDP port first: a server is up on both or on neither, and this one
+    // can be taken without anybody noticing.
+    if (limits_.http3.enabled) {
+      h3_ = new quic::Endpoint();
+      const size_t buffer = limits_.http3.socketBufferSize ? limits_.http3.socketBufferSize : kUdpBuffer;
+      if (const int r = h3_->claim(reinterpret_cast<const sockaddr*>(&addr), limits_.reusePort, buffer); r != 0) {
+        udpRefused_ = true;
+        return fail(r);
+      }
+    }
+#endif
 #if defined(__linux__)
     if (kind_ == TransportKind::Uring) {
       // Per-thread ring, created lazily by the first uring listener on this
@@ -935,15 +1011,22 @@ class Server {
       const uint8_t* b = reinterpret_cast<const uint8_t*>(&netOrder);
       return static_cast<uint16_t>((static_cast<uint16_t>(b[0]) << 8) | b[1]);
     };
-    struct sockaddr_storage bound;
+    struct sockaddr_storage bound = addr;
     int len = sizeof(bound);
+    int got = port;
     if (tBoundName(&bound, &len)) {
-      if (bound.ss_family == AF_INET)
-        return bePort(reinterpret_cast<sockaddr_in*>(&bound)->sin_port);
-      if (bound.ss_family == AF_INET6)
-        return bePort(reinterpret_cast<sockaddr_in6*>(&bound)->sin6_port);
+      if (bound.ss_family == AF_INET) got = bePort(reinterpret_cast<sockaddr_in*>(&bound)->sin_port);
+      if (bound.ss_family == AF_INET6) got = bePort(reinterpret_cast<sockaddr_in6*>(&bound)->sin6_port);
     }
-    return port;
+#if defined(MORO_HTTP3)
+    if (limits_.http3.enabled) {
+      if (const int r = h3Listen(got); r != 0) {  // (no memory, or no descriptor, for the loop's handles)
+        stopListening();
+        return fail(r);
+      }
+    }
+#endif
+    return got;
   }
 
   // Shut down: stop accepting, close the sweep timer and every live connection, and - once all uv handles are actually reaped (async) - delete this Server and invoke onClosed(user) so the binding can free its per-server JS state. Idempotent. Stop accepting new connections while existing ones keep being served - the first half of a graceful shutdown (drain in-flight work, then close()). Idempotent; close() remains the full teardown.
@@ -963,9 +1046,17 @@ class Server {
         h2Flush(c);
       }
     }
+#if defined(MORO_HTTP3)
+    if (h3_ != nullptr) h3_->stopAccepting();
+#endif
   }
 
-  void close(void (*onClosed)(void*) = nullptr, void* user = nullptr) {
+  // `now`: the thread or the process is ending, and waits for nothing. (Also
+  // for a server that is being closed already.)
+  void close(void (*onClosed)(void*) = nullptr, void* user = nullptr, bool now = false) {
+#if defined(MORO_HTTP3)
+    if (closeRequested_ && now && h3_ != nullptr) h3_->close(/*now=*/true);
+#endif
     if (closeRequested_) return;
     closeRequested_ = true;
     onClosed_ = onClosed;
@@ -1000,6 +1091,11 @@ class Server {
     // Close every live connection (doClose mutates conns_, so iterate a copy).
     std::vector<Connection*> live(conns_.begin(), conns_.end());
     for (Connection* c : live) doClose(c);
+#if defined(MORO_HTTP3)
+    // (The answers that have been given on QUIC connections still go out: the
+    // server is closed when they have. See Endpoint::close.)
+    if (h3_ != nullptr) h3_->close(now);
+#endif
     // Deliver every onAborted the loop above queued BEFORE returning: the
     // caller (engine.close() in JS) drops its in-flight table right after
     // this returns, so a notification arriving a turn later would find no
@@ -1013,14 +1109,29 @@ class Server {
     checkFullyClosed();  // handles the (rare) zero-handle case synchronously
   }
 
+  // The process is about to exit, from wherever it is: what has been answered
+  // over QUIC goes out, and its clients are told that the server is gone. (The
+  // kernel does as much for a socket of TCP.)
+  void leaveQuic() {
+#if defined(MORO_HTTP3)
+    if (h3_ != nullptr) h3_->farewell();
+#endif
+  }
+
   static Connection* lookup(uint32_t reqId) {
     return globalRequests().find(reqId);
   }
 
   std::string remoteAddress(Connection* c) {
-    if (c->h2Parent) c = c->h2Parent;  // an HTTP/2 request: its connection's peer
+    if (c->h2Parent) c = c->h2Parent;  // an HTTP/2 or HTTP/3 request: its connection's peer
     struct sockaddr_storage addr;
     int len = sizeof(addr);
+#if defined(MORO_HTTP3)
+    if (c->proto == 3) {
+      const UdpAddr peer = quic::Endpoint::peerOf(h3Conn(c));
+      memcpy(&addr, &peer.in6, peer.len);
+    } else
+#endif
     if (!tPeerName(c, &addr, &len)) return "";
     char ip[INET6_ADDRSTRLEN] = {0};
     if (addr.ss_family == AF_INET)
@@ -1145,7 +1256,8 @@ class Server {
     if (c->responseStarted) {
       if (c->responseEnded) return;  // already answered (a response that has ended has started)
       if (c->h2Parent) {
-        h2Respond(c, status, headersBlock, customCL, body, bodyLen, tpl);
+        if (isHttp3(c)) streamRespond<Http3Wire>(c, status, headersBlock, customCL, body, bodyLen, tpl);
+        else streamRespond<Http2Wire>(c, status, headersBlock, customCL, body, bodyLen, tpl);
         return;
       }
       // The head of this response is already on the wire (writeHead() or
@@ -1162,7 +1274,8 @@ class Server {
       return;
     }
     if (c->h2Parent) {
-      h2Respond(c, status, headersBlock, customCL, body, bodyLen, tpl);
+      if (isHttp3(c)) streamRespond<Http3Wire>(c, status, headersBlock, customCL, body, bodyLen, tpl);
+      else streamRespond<Http2Wire>(c, status, headersBlock, customCL, body, bodyLen, tpl);
       return;
     }
 
@@ -1331,7 +1444,8 @@ class Server {
                  long long customCL, const ResponseTemplate* tpl = nullptr) {
     if (!c || c->responseStarted || c->closing) return;
     if (c->h2Parent) {
-      h2WriteHead(c, status, headersBlock, customCL, tpl);
+      if (isHttp3(c)) streamWriteHead<Http3Wire>(c, status, headersBlock, customCL, tpl);
+      else streamWriteHead<Http2Wire>(c, status, headersBlock, customCL, tpl);
       return;
     }
     c->responseStarted = true;
@@ -1384,7 +1498,9 @@ class Server {
   // Streaming chunk. Returns false on backpressure (wait for onWritable).
   bool write(Connection* c, const char* data, size_t len) {
     if (!c || c->responseEnded || c->closing) return false;
-    if (c->h2Parent) return h2Write(c, data, len);
+    if (c->h2Parent) {
+      return isHttp3(c) ? streamWrite<Http3Wire>(c, data, len) : streamWrite<Http2Wire>(c, data, len);
+    }
     // write() without writeHead(): synthesize an implicit 200 chunked head (Node behavior). Raw body bytes with no status line would corrupt this response and desync every follow-up response on a keep-alive socket.
     if (!c->responseStarted) {
       writeHead(c, 200, std::string(), -1);
@@ -1433,7 +1549,8 @@ class Server {
   void end(Connection* c, const char* data, size_t len) {
     if (!c || c->responseEnded || c->closing) return;
     if (c->h2Parent) {
-      h2End(c, data, len);
+      if (isHttp3(c)) streamEnd<Http3Wire>(c, data, len);
+      else streamEnd<Http2Wire>(c, data, len);
       return;
     }
 
@@ -1511,7 +1628,7 @@ class Server {
   // every other respect and asks for a protocol version other than 13.
   uint32_t upgradeToWebSocket(Connection* c, bool* unsupportedVersion = nullptr) {
     if (!c || c->responseStarted || c->closing) return 0;
-    if (c->h2Parent) return 0;  // no WebSockets over HTTP/2 (RFC 8441 is not implemented)
+    if (c->h2Parent) return 0;  // no WebSockets over HTTP/2 or HTTP/3 (RFC 8441, RFC 9220 are not implemented)
     // RFC 6455 §4.2.1 item 1: the handshake is "an HTTP/1.1 or higher GET
     // request". Any other method, and HTTP/1.0, is an ordinary request
     // whatever headers it carries.
@@ -1679,6 +1796,11 @@ class Server {
   // Send a WebSocket data frame (server frames are never masked, §5.1). permessage-deflate: when negotiated and the message is at least the configured threshold, compress it and set RSV1 (RFC 7692 §7.2.1).
   bool wsSend(Connection* c, const char* data, size_t len, bool isBinary) {
     if (!c || !c->isWebSocket || c->closing || c->wsClosing) return false;
+#if defined(__linux__)
+    // What is held for it goes first, so that what its socket makes of that is
+    // known below.
+    heldFirst(c);
+#endif
     // Whether bytes of an earlier send are still waiting for the socket (see
     // the backpressure check below). pendingWrites is zero on a connection
     // that is keeping up, so the common case reads one field.
@@ -1906,6 +2028,11 @@ class Server {
       std::string& cork = c->rq->corkBuf;
       const bool direct = cork.empty() && tlsDirectOk(c) && c->stagedCount == 0 &&
                           !c->aheadComplete && tlsGather_.conn != c;
+#if defined(__linux__)
+      // Or is held with the rest of a batch of the loop's turn. (The end of a
+      // reply, that is. What a handler streams goes as it is given.)
+      if (direct && terminal && tlsHold(c, head, body)) return;
+#endif
       if (!direct && (tlsGather_.conn == c || tlsCompany(c))) {
         tlsCork(c, head, body, terminal);
         return;
@@ -2435,6 +2562,34 @@ class Server {
     queueWrite(c, std::string(data), terminal);
   }
 
+#if defined(__linux__)
+  // The part of a held write the socket did not take (EpollLoop::sendHeldOf).
+  // queueWrite() for this one purpose: a limit on what may be queued is not
+  // applied here, since this may run inside another write to the connection,
+  // which is given its own look at it (or in EpollLoop::sendHeld, which looks).
+  void queueUnsent(Connection* c, std::string&& data) {
+    WriteReq* wr = new WriteReq{};
+    wr->conn = c;
+    wr->data = std::move(data);
+    wr->terminal = false;
+    c->pendingWrites++;
+#if defined(MORO_ENGINE_TEST_FAULTS)
+    // (A socket made to take only part of a write takes the rest when the
+    // loop finds it writable, as a full one does, and not at once.)
+    if (EpollLoop::testHeldSend() != SIZE_MAX) {
+      c->ep.inFlush = true;  // (queued, and not pushed)
+      epollQueueWrite(c, wr);
+      c->ep.inFlush = false;
+      epollWantOut(c, true);
+      noteHeld(c);
+      return;
+    }
+#endif
+    epollQueueWrite(c, wr);
+    noteHeld(c);  // the buffer budget: bytes the socket did not take
+  }
+#endif
+
   // Queued (owned) write: WriteReq holds the bytes until uv flushes them.
   void queueWrite(Connection* c, std::string&& data, bool terminal) {
     // A buffer that reaches the queue stays allocated until the peer has
@@ -2713,6 +2868,72 @@ class Server {
     flushCorked(c);
   }
 
+  // The last thing a dispatch does: the handlers of what was read from `c`
+  // have returned, and what they answered goes out. Or, when `c` is the
+  // socket being served in a batch of its loop's turn, is held to go with the
+  // rest of the batch (EpollLoop, "Batches"). Here, and in tlsHold(), and
+  // nowhere else: of the application's code only what `c`'s own handlers do
+  // after they have answered can run between this and the batch's next look
+  // at the clock (over TLS; and the continuations of a WebSocket's handlers,
+  // which run when the scope of the read closes), and that is counted
+  // (serveBatches).
+  MORO_ALWAYS_INLINE void flushTail(Connection* c) {
+#if defined(__linux__)
+    if (kind_ == TransportKind::Epoll && epoll_->serving == c) {
+      holdTail(c);
+      return;
+    }
+#endif
+    flushCork(c);
+  }
+#if defined(__linux__)
+  MORO_NOINLINE void holdTail(Connection* c) {
+    std::string& cork = c->rq->corkBuf;
+    if (cork.empty() || c->closing) {
+      // (As in flushCork: the batch's small TLS replies may still have to be
+      // sealed into it.)
+      if (tlsGather_.conn != c || !tlsUngather(c)) return;
+    }
+    // Not the last response of a connection, whose end goes with it.
+    if (!c->batchClose && c->pendingWrites == 0 && epoll_->hold(c, cork.data(), cork.size())) {
+      cork.clear();
+      if (cork.capacity() > 16384) cork.shrink_to_fit();  // (as flushCorked does)
+      return;
+    }
+    flushCorked(c);
+  }
+  // A TLS reply that is all of its dispatch, and would go to the socket record
+  // by record as it is encrypted (tlsWrite), is held too when it is small and
+  // the connection goes on after it. As it is given, and not at the end of
+  // the dispatch: until 1.4.0 such a reply was the kernel's when respond()
+  // returned, and a handler that then closes the server, ends the process or
+  // turns the loop finds it where all of those look. False: it is not, and
+  // nothing has been done with it.
+  MORO_NOINLINE bool tlsHold(Connection* c, std::string_view head, std::string_view body) {
+    if (kind_ != TransportKind::Epoll || epoll_->serving != c || !c->reqKeepAlive ||
+        head.size() + body.size() + kTlsHoldExtra > HeldWrites<Connection>::kLargest || !epoll_->canHold(c)) {
+      return false;
+    }
+    std::string& cipher = cipherScratch_;
+    cipher.clear();
+    const bool ok = (head.empty() || c->tls->writePlain(head.data(), head.size(), cipher, !body.empty())) &&
+                    (body.empty() || c->tls->writePlain(body.data(), body.size(), cipher));
+    if (!ok) {
+      closeForFailedSend(c, /*abort=*/false);
+      return true;
+    }
+    // (It fits. If a cipher suite ever adds more than was reckoned with, the
+    // records leave with the end of the dispatch: they are numbered, and
+    // cannot be made again.)
+    if (!epoll_->hold(c, cipher.data(), cipher.size())) c->rq->corkBuf.append(cipher);
+    completeCorkedResponse(c);
+    return true;
+  }
+  // What two records add to their plaintext, with room to spare: header,
+  // nonce or IV, tag or MAC, padding.
+  static constexpr size_t kTlsHoldExtra = 256;
+#endif
+
   MORO_NOINLINE void flushCorked(Connection* c) {
     // A single huge corked response (respond() appends the whole frame to
     // corkBuf) can exceed one uv_buf_t; defer it to the queued path below,
@@ -2841,9 +3062,15 @@ class Server {
         handleParse(c, st);
         break;
       }
+#if defined(__linux__)
+      // Another request, in a batch of its own (the one before it ended its
+      // batch: an Upgrade nobody took). Over TLS the answer to that one may be
+      // held (tlsHold), and does not wait for this one's handler.
+      heldFirst(c);
+#endif
     }
     c->corked = false;
-    if (!c->closing) flushCork(c);
+    if (!c->closing) flushTail(c);
     if (c->batchClose && !c->closing) closeOnceFlushed(c);
   }
 
@@ -3069,9 +3296,14 @@ class Server {
       } else {
         break;  // nothing buffered: the next request comes with the next read
       }
+#if defined(__linux__)
+      // Over TLS the answer just given may be held (tlsHold). It does not wait
+      // for the handler of another request that came with it.
+      if (st == ParseStatus::Complete) heldFirst(c);
+#endif
     }
     c->corked = false;
-    if (!c->closing) flushCork(c);
+    if (!c->closing) flushTail(c);
     if (c->batchClose && !c->closing) closeOnceFlushed(c);
   }
 
@@ -3283,14 +3515,12 @@ class Server {
     return sc;
   }
 
-  // A complete request on stream `st` of connection `c` (from the session,
-  // inside its feed).
-  void h2OnRequest(Connection* c, h2::Stream& st) {
-    if (c->closing) return;
+  // The request a stream of connection `c` has assembled, on a Connection of
+  // its own (HTTP/2 and HTTP/3 alike).
+  MORO_ALWAYS_INLINE Connection* streamRequest(Connection* c, RequestHead& st) {
     Connection* sc = h2Acquire();
     sc->h2Parent = c;
-    sc->h2s = &st;
-    sc->proto = 2;
+    sc->proto = c->proto;
     sc->rq->method = st.method;
     // Swapped, as a staged HTTP/1 request is: the stream gets this
     // Connection's previous buffers for the next request it assembles.
@@ -3307,6 +3537,15 @@ class Server {
     sc->reqId = nextReqId();
     sc->active = true;
     globalRequests().insert(sc->reqId, sc);
+    return sc;
+  }
+
+  // A complete request on stream `st` of connection `c` (from the session,
+  // inside its feed).
+  void h2OnRequest(Connection* c, h2::Stream& st) {
+    if (c->closing) return;
+    Connection* sc = streamRequest(c, st);
+    sc->h2s = &st;
     c->h2->hold(st, sc);
 
     if (hasEngineRoutes() && tryStaticRoute(sc)) {
@@ -3361,6 +3600,9 @@ class Server {
   // The handler's last word on `sc` is about to be sent: its stream is no
   // longer held for it (and must not be touched through `sc` again).
   void h2Detach(Connection* sc) {
+#if defined(MORO_HTTP3)
+    if (sc->proto == 3) return h3Detach(sc);
+#endif
     if (sc->h2s != nullptr && sc->h2Parent != nullptr && sc->h2Parent->h2 != nullptr)
       sc->h2Parent->h2->release(*sc->h2s);
     sc->h2s = nullptr;
@@ -3383,6 +3625,9 @@ class Server {
     sc->rq->jsBody.reset();
     sc->rq->jsLent.reset();
     recycleBody(sc);
+#if defined(MORO_HTTP3)
+    if (sc->h3 != nullptr) h3Detach(sc);
+#endif
     if (sc->h2s != nullptr && p != nullptr && p->h2 != nullptr) p->h2->release(*sc->h2s);
     if (sc->wantDrain) h2ForgetWaiter(sc->reqId);
     sc->reqId = 0;
@@ -3415,7 +3660,9 @@ class Server {
   // connection is going away): JS is told once, unless it never heard of the
   // request - one still waiting in the batch is simply dropped.
   void h2OnAborted(Connection* sc) {
+    if (!sc->active) return;  // (never: it is finished, and may be another client's by now)
     sc->h2s = nullptr;  // the stream is gone; nothing more can be sent on it
+    sc->h3 = nullptr;
     for (size_t i = h2BatchBase_; i < h2Batch_.size(); i++) {
       if (h2Batch_[i] != sc) continue;
       if (h2InBatchCall_ && sc->h2Gen == h2BatchGen_) break;  // already handed to JS
@@ -3503,9 +3750,14 @@ class Server {
 
   // The connection is closing: every request in flight on it is over.
   void h2Teardown(Connection* p) {
+    streamsTeardown(p, *p->h2);
+    p->h2->abandon();
+  }
+  template <typename Session>
+  void streamsTeardown(Connection* p, const Session& session) {
     if (h2InBatchCall_ && h2BatchParent_ == p) h2CutBatch();
     std::vector<Connection*> held;
-    p->h2->forEachHeld([&held](void* user) { held.push_back(static_cast<Connection*>(user)); });
+    session.forEachHeld([&held](void* user) { held.push_back(static_cast<Connection*>(user)); });
     // (Each is checked again when its turn comes: told in place, a handler
     // may answer another of these requests from inside onAborted, and that
     // one is then finished and must not be finished a second time.)
@@ -3520,7 +3772,6 @@ class Server {
         i++;
       }
     }
-    p->h2->abandon();
   }
 
   // The header block of a response: the status and the application's headers
@@ -3528,7 +3779,7 @@ class Server {
   // `headersBlock` is the HTTP/1 form the binding builds - "Name: value\r\n"
   // lines - so one representation serves both protocols; names are lowercased
   // here, and the headers that describe an HTTP/1 connection are dropped.
-  void h2Head(std::string& out, int status, const std::string& headersBlock,
+  void h2Head(h2::Session& session, std::string& out, int status, const std::string& headersBlock,
               const ResponseTemplate* tpl) {
     if (tpl != nullptr) {
       if (tpl->h2Block.empty()) h2EncodeHead(tpl->h2Block, status, headersBlock);
@@ -3536,17 +3787,39 @@ class Server {
     } else {
       h2EncodeHead(out, status, headersBlock);
     }
-    const std::string& line = dateLine();  // "Date: <29 bytes>\r\n"
+    const std::string& line = dateLine();  // "Date: <29 bytes>\r\n", and Alt-Svc behind it
     if (h2DateAt_ != dateCachedAt_ || h2Date_.empty()) {
       h2Date_.clear();
-      h2::encodeField(h2Date_, "date", std::string_view(line).substr(6, line.size() - 8));
+      h2::encodeField(h2Date_, "date", std::string_view(line).substr(6, 29));
       h2DateAt_ = dateCachedAt_;
     }
     out.append(h2Date_);
+    // That there is HTTP/3, with the connection's first responses: a client
+    // remembers it for as long as it says (RFC 7838 3.1), and thirty bytes
+    // more in each of the thousands that may follow tell it nothing. The first
+    // few and not the first alone, because it is remembered for the origin of
+    // the request, and one connection can carry requests for several.
+    if (!h2AltSvc_.empty() && session.advertised < kAltSvcResponses) {
+      session.advertised++;
+      out.append(h2AltSvc_);
+    }
   }
 
   static void h2EncodeHead(std::string& out, int status, const std::string& headersBlock) {
     h2::encodeStatus(out, status);
+    encodeHeaderLines<H2Field>(out, headersBlock);
+  }
+  struct H2Field {
+    static MORO_ALWAYS_INLINE void put(std::string& out, std::string_view name, std::string_view value) {
+      h2::encodeField(out, name, value, /*sensitive=*/name == "set-cookie");
+    }
+  };
+
+  // The lines of a header block as fields of HTTP/2 or HTTP/3: Field::put()
+  // for each, the name lowercased, without the ones that describe an HTTP/1
+  // connection and without Content-Length (which the engine adds).
+  template <typename Field>
+  static MORO_ALWAYS_INLINE void encodeHeaderLines(std::string& out, const std::string& headersBlock) {
     char lower[128];
     size_t pos = 0;
     const size_t n = headersBlock.size();
@@ -3568,67 +3841,168 @@ class Server {
           name[i] = (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + 32) : ch;
         }
         const std::string_view lname(name, nameLen);
-        if (!h2::isConnectionSpecific(lname) && lname != "content-length")
-          h2::encodeField(out, lname, value, /*sensitive=*/lname == "set-cookie");
+        if (!isConnectionSpecific(lname) && lname != "content-length") Field::put(out, lname, value);
       }
       pos = eol + 2;
     }
   }
 
-  static void h2ContentLength(std::string& out, unsigned long long v) {
+  // ---- responses on a stream of their own: HTTP/2 and HTTP/3 ----
+  //
+  // What a response is - which statuses have no body, what a declared length
+  // means, what becomes of a handler that ends short of it - is HTTP's, and
+  // the same on both. What differs is how a head and a piece of body are
+  // written and what "full" means, and that is a Wire.
+
+  struct Http2Wire {
+    using Stream = h2::Stream;
+    static MORO_ALWAYS_INLINE Stream* stream(const Connection* sc) { return sc->h2s; }
+    static MORO_ALWAYS_INLINE void head(Server* s, Connection* p, std::string& block, int status,
+                                        const std::string& headersBlock, const ResponseTemplate* tpl) {
+      s->h2Head(*p->h2, block, status, headersBlock, tpl);
+    }
+    static MORO_ALWAYS_INLINE void length(std::string& block, std::string_view digits) {
+      h2::encodeField(block, "content-length", digits);
+    }
+    // A whole response: HEADERS, then the body as DATA.
+    static MORO_ALWAYS_INLINE void whole(Connection* p, Stream& st, const std::string& block, const char* body, size_t len) {
+      p->h2->sendHeaders(st, block, len == 0);
+      if (len != 0) p->h2->sendData(st, body, len, /*endStream=*/true);
+    }
+    static MORO_ALWAYS_INLINE void headOnly(Connection* p, Stream& st, const std::string& block) {
+      p->h2->sendHeaders(st, block, /*endStream=*/false);
+    }
+    static MORO_ALWAYS_INLINE void last(Connection* p, Stream& st, const char* data, size_t len) {
+      p->h2->sendData(st, data, len, /*endStream=*/true);
+    }
+    // Cut off after `len` more bytes: what closing the connection says on
+    // HTTP/1.
+    static MORO_ALWAYS_INLINE void cut(Connection* p, Stream& st, const char* data, size_t len) {
+      if (len) p->h2->sendData(st, data, len, /*endStream=*/false);
+      p->h2->reset(st, h2::kInternalError);
+    }
+    static MORO_ALWAYS_INLINE void written(Server* s, Connection* p) { s->h2Written(p); }
+    // A piece of body. False: the handler is to wait for onWritable. Two
+    // things can be full: the stream's flow-control window (the session tells
+    // us when it opens) and the socket (completeWrite does).
+    static MORO_ALWAYS_INLINE bool piece(Server* s, Connection* p, Connection* sc, Stream& st, const char* data, size_t len) {
+      const size_t heldBack = p->h2->sendData(st, data, len, /*endStream=*/false);
+      s->h2Written(p);
+      if (p->closing) return false;
+      if (heldBack >= s->limits_.writeHighWaterMark) {
+        sc->wantDrain = true;
+        st.wantDrain = true;
+        return false;
+      }
+      if (s->tPendingBytes(p) >= s->limits_.writeHighWaterMark) {
+        sc->wantDrain = true;
+        p->wantDrain = true;
+        s->h2Waiters_.emplace_back(sc->reqId, p);
+        return false;
+      }
+      return true;
+    }
+  };
+
+#if defined(MORO_HTTP3)
+  struct Http3Wire {
+    using Stream = h3::Stream;
+    static MORO_ALWAYS_INLINE Stream* stream(const Connection* sc) { return static_cast<h3::Stream*>(sc->h3); }
+    static MORO_ALWAYS_INLINE void head(Server* s, Connection*, std::string& block, int status,
+                                        const std::string& headersBlock, const ResponseTemplate* tpl) {
+      s->h3Head(block, status, headersBlock, tpl);
+    }
+    static MORO_ALWAYS_INLINE void length(std::string& block, std::string_view digits) {
+      qpack::encodeField(block, "content-length", digits);
+    }
+    static MORO_ALWAYS_INLINE void whole(Connection* p, Stream& st, const std::string& block, const char* body, size_t len) {
+      h3Session(p)->respond(st, block, body, len);
+    }
+    static MORO_ALWAYS_INLINE void headOnly(Connection* p, Stream& st, const std::string& block) {
+      h3Session(p)->sendHeaders(st, block, /*end=*/false);
+    }
+    static MORO_ALWAYS_INLINE void last(Connection* p, Stream& st, const char* data, size_t len) {
+      h3Session(p)->sendData(st, data, len, /*end=*/true);
+    }
+    static MORO_ALWAYS_INLINE void cut(Connection* p, Stream& st, const char*, size_t) {
+      // (The bytes that go with it on the others would be dropped here: a
+      // reset stream gives up what has not been acknowledged.)
+      h3Session(p)->reset(st, h3::kInternalError);
+    }
+    static MORO_ALWAYS_INLINE void written(Server* s, Connection* p) { s->h3Written(p); }
+    // The one thing that can be full is what QUIC has not been able to send:
+    // the stream's and the connection's windows, and congestion control.
+    static MORO_ALWAYS_INLINE bool piece(Server* s, Connection* p, Connection* sc, Stream& st, const char* data, size_t len) {
+      const uint64_t waiting = h3Session(p)->sendData(st, data, len, /*end=*/false);
+      s->h3Written(p);
+      if (p->closing) return false;
+      if (waiting < s->limits_.writeHighWaterMark) return true;
+      sc->wantDrain = true;
+      st.wantDrain = true;
+      return false;
+    }
+  };
+  static MORO_ALWAYS_INLINE bool isHttp3(const Connection* c) { return c->proto == 3; }
+#else
+  using Http3Wire = Http2Wire;  // (no request of this binary is one)
+  static constexpr bool isHttp3(const Connection*) { return false; }
+#endif
+
+  template <typename Wire>
+  static MORO_ALWAYS_INLINE void streamLength(std::string& block, unsigned long long v) {
     char buf[20];
     char* p = buf + sizeof(buf);
     do {
       *--p = static_cast<char>('0' + (v % 10));
       v /= 10;
     } while (v != 0);
-    h2::encodeField(out, "content-length", std::string_view(p, static_cast<size_t>(buf + sizeof(buf) - p)));
+    Wire::length(block, std::string_view(p, static_cast<size_t>(buf + sizeof(buf) - p)));
   }
 
-  // respond() for an HTTP/2 request: HEADERS, then the body as DATA.
-  void h2Respond(Connection* sc, int status, const std::string& headersBlock, long long customCL,
-                 const char* body, size_t bodyLen, const ResponseTemplate* tpl) {
+  // respond() on a stream.
+  template <typename Wire>
+  void streamRespond(Connection* sc, int status, const std::string& headersBlock, long long customCL,
+                     const char* body, size_t bodyLen, const ResponseTemplate* tpl) {
     Connection* p = sc->h2Parent;
-    h2::Stream* st = sc->h2s;
+    auto* st = Wire::stream(sc);
     if (st == nullptr || p->closing) {
       h2Done(sc);
       return;
     }
-    // After writeHead() the head is out: a second HEADERS frame would be a
-    // malformed response, so this one only finishes the body.
+    // After writeHead() the head is out: a second one would be a malformed
+    // response, so this one only finishes the body.
     if (sc->responseStarted) {
-      h2End(sc, body, bodyLen);
+      streamEnd<Wire>(sc, body, bodyLen);
       return;
     }
     const bool bodyless = isBodyless(status);
     if (bodyless || status == 205) bodyLen = 0;
     std::string& block = h2Block_;
     block.clear();
-    h2Head(block, status, headersBlock, tpl);
+    Wire::head(this, p, block, status, headersBlock, tpl);
     // Content-Length exactly as the HTTP/1 path declares it (appendResponseHead).
     if (!bodyless) {
-      h2ContentLength(block, (sc->isHead && customCL >= 0 && status != 205)
-                                 ? static_cast<unsigned long long>(customCL)
-                                 : static_cast<unsigned long long>(bodyLen));
+      streamLength<Wire>(block, (sc->isHead && customCL >= 0 && status != 205)
+                                    ? static_cast<unsigned long long>(customCL)
+                                    : static_cast<unsigned long long>(bodyLen));
     } else if (customCL >= 0 && status == 304) {
-      h2ContentLength(block, static_cast<unsigned long long>(customCL));
+      streamLength<Wire>(block, static_cast<unsigned long long>(customCL));
     }
-    const bool noBody = sc->isHead || bodyLen == 0;
-    h2::Session* session = p->h2;
-    // The stream is let go of first - once END_STREAM is out it no longer
+    if (sc->isHead) bodyLen = 0;
+    // The stream is let go of first - once its last byte is out it no longer
     // exists - and the request's own buffers last: `body` may be one of
     // them (a lent body sent straight back).
     h2Detach(sc);
-    session->sendHeaders(*st, block, noBody);
-    if (!noBody) session->sendData(*st, body, bodyLen, /*endStream=*/true);
+    Wire::whole(p, *st, block, body, bodyLen);
     h2Done(sc);
-    h2Written(p);
+    Wire::written(this, p);
   }
 
-  void h2WriteHead(Connection* sc, int status, const std::string& headersBlock, long long customCL,
-                   const ResponseTemplate* tpl) {
+  template <typename Wire>
+  void streamWriteHead(Connection* sc, int status, const std::string& headersBlock, long long customCL,
+                       const ResponseTemplate* tpl) {
     Connection* p = sc->h2Parent;
-    h2::Stream* st = sc->h2s;
+    auto* st = Wire::stream(sc);
     sc->responseStarted = true;
     sc->bodylessStatus = isBodyless(status);
     sc->bodyBytesSent = 0;
@@ -3637,64 +4011,49 @@ class Server {
     if (st == nullptr || p->closing) return;
     std::string& block = h2Block_;
     block.clear();
-    h2Head(block, status, headersBlock, tpl);
+    Wire::head(this, p, block, status, headersBlock, tpl);
     // A length on a 304 only, among the statuses without a body (see writeHead).
-    if (customCL >= 0 && (!sc->bodylessStatus || status == 304))
-      h2ContentLength(block, static_cast<unsigned long long>(customCL));
-    p->h2->sendHeaders(*st, block, /*endStream=*/false);
-    h2Written(p);
+    if (customCL >= 0 && (!sc->bodylessStatus || status == 304)) {
+      streamLength<Wire>(block, static_cast<unsigned long long>(customCL));
+    }
+    Wire::headOnly(p, *st, block);
+    Wire::written(this, p);
   }
 
-  bool h2Write(Connection* sc, const char* data, size_t len) {
-    if (!sc->responseStarted) h2WriteHead(sc, 200, std::string(), -1, nullptr);
+  template <typename Wire>
+  bool streamWrite(Connection* sc, const char* data, size_t len) {
+    if (!sc->responseStarted) streamWriteHead<Wire>(sc, 200, std::string(), -1, nullptr);
     Connection* p = sc->h2Parent;
-    h2::Stream* st = sc->h2s;
+    auto* st = Wire::stream(sc);
     if (st == nullptr || p->closing) return false;
     if (sc->isHead || sc->bodylessStatus || len == 0) return true;
-    if (sc->declaredLen >= 0) {  // never past a declared Content-Length (8.1.1 makes that malformed)
+    if (sc->declaredLen >= 0) {  // never past a declared Content-Length (that makes the response malformed)
       const unsigned long long declared = static_cast<unsigned long long>(sc->declaredLen);
       if (sc->bodyBytesSent >= declared) return true;
       if (sc->bodyBytesSent + len > declared) len = static_cast<size_t>(declared - sc->bodyBytesSent);
     }
     sc->bodyBytesSent += len;
-    const size_t heldBack = p->h2->sendData(*st, data, len, /*endStream=*/false);
-    h2Written(p);
-    if (p->closing) return false;
-    // Two things can be full: the stream's flow-control window (the session
-    // tells us when it opens) and the socket (completeWrite does).
-    if (heldBack >= limits_.writeHighWaterMark) {
-      sc->wantDrain = true;
-      st->wantDrain = true;
-      return false;
-    }
-    if (tPendingBytes(p) >= limits_.writeHighWaterMark) {
-      sc->wantDrain = true;
-      p->wantDrain = true;
-      h2Waiters_.emplace_back(sc->reqId, p);
-      return false;
-    }
-    return true;
+    return Wire::piece(this, p, sc, *st, data, len);
   }
 
-  void h2End(Connection* sc, const char* data, size_t len) {
+  template <typename Wire>
+  void streamEnd(Connection* sc, const char* data, size_t len) {
     Connection* p = sc->h2Parent;
-    h2::Stream* st = sc->h2s;
+    auto* st = Wire::stream(sc);
     if (st == nullptr || p->closing) {
       h2Done(sc);
       return;
     }
-    h2::Session* session = p->h2;
     if (!sc->responseStarted) {  // end() without writeHead(): a 200 with this as the whole body
       std::string& block = h2Block_;
       block.clear();
-      h2Head(block, 200, std::string(), nullptr);
-      const bool noBody = sc->isHead || len == 0;
-      h2ContentLength(block, sc->isHead ? 0 : len);
+      Wire::head(this, p, block, 200, std::string(), nullptr);
+      if (sc->isHead) len = 0;
+      streamLength<Wire>(block, len);
       h2Detach(sc);
-      session->sendHeaders(*st, block, noBody);
-      if (!noBody) session->sendData(*st, data, len, /*endStream=*/true);
+      Wire::whole(p, *st, block, data, len);
       h2Done(sc);
-      h2Written(p);
+      Wire::written(this, p);
       return;
     }
     if (sc->isHead || sc->bodylessStatus) {
@@ -3708,18 +4067,320 @@ class Server {
         !sc->isHead && !sc->bodylessStatus && sc->declaredLen >= 0 &&
         sc->bodyBytesSent + len < static_cast<unsigned long long>(sc->declaredLen);
     h2Detach(sc);
-    if (shortOfDeclared) {
-      // Fewer bytes than the Content-Length promised: the response is
-      // malformed if it ends normally, so it is cut off instead - what
-      // closing the connection says on HTTP/1.
-      if (len) session->sendData(*st, data, len, /*endStream=*/false);
-      session->reset(*st, h2::kInternalError);
-    } else {
-      session->sendData(*st, data, len, /*endStream=*/true);
-    }
+    // Fewer bytes than the Content-Length promised: the response is malformed
+    // if it ends normally, so it is cut off instead.
+    if (shortOfDeclared) Wire::cut(p, *st, data, len);
+    else Wire::last(p, *st, data, len);
     h2Done(sc);
-    h2Written(p);
+    Wire::written(this, p);
   }
+
+  // Connections of clients that speak HTTP/3.
+  size_t quicConnections() const {
+#if defined(MORO_HTTP3)
+    return h3_ != nullptr ? h3_->connections().size() : 0;
+#else
+    return 0;
+#endif
+  }
+
+#if defined(MORO_HTTP3)
+  // ---- HTTP/3 ----
+  //
+  // quic.h is the transport and http3.h the protocol on it; this is where
+  // they meet the rest of the server, and it is the HTTP/2 section over again
+  // with less in it: a request is put on a Connection of its own, handed to
+  // JS in batches and answered by the same calls. There is no socket to write
+  // to and none to be full. The endpoint takes what the session has to send
+  // when a read has been dealt with, and before the loop waits otherwise.
+  //
+  // Each QUIC connection has a Connection that stands for it (`front` below):
+  // it is what its requests have for an h2Parent, and what the buffer budget
+  // counts. It has no transport state, is in none of the lists of sockets,
+  // and nothing that is about a socket is ever asked of it.
+
+  static quic::Conn* h3Conn(const Connection* c) { return static_cast<quic::Conn*>(c->h3); }
+  static h3::Session* h3Session(const Connection* c) { return h3Conn(c)->session.get(); }
+
+  // Starts the UDP side of a server that is now listening on TCP, on the port
+  // listen() took for it (h3_, claimed).
+  static constexpr size_t kUdpBuffer = 4u << 20;
+  int h3Listen(int port) {
+    const Http3Options& o = limits_.http3;
+    quic::Options q;
+    h3::Settings& s = q.http;
+    s.maxHeaderListSize = o.maxHeaderListSize ? o.maxHeaderListSize
+                                              : static_cast<uint32_t>(std::min<size_t>(limits_.maxHeadSize, 0x3fffffffu));
+    s.maxBodySize = limits_.maxBodySize;
+    s.maxHeaders = limits_.maxHeaders;
+    s.maxUriSize = limits_.maxUriSize;
+    s.allowNonAsciiTarget = limits_.allowNonAsciiTarget;
+    if (o.qpackMaxTableCapacity >= 0) s.qpackMaxTableCapacity = static_cast<uint32_t>(o.qpackMaxTableCapacity);
+    if (o.connectionWindowSize) s.connectionWindow = o.connectionWindowSize;
+    if (o.initialWindowSize) s.streamWindow = o.initialWindowSize;
+    s.connectionWindow = std::max<uint64_t>(s.connectionWindow, s.streamWindow);
+    if (o.maxConcurrentStreams) q.maxConcurrentStreams = o.maxConcurrentStreams;
+    if (o.retryThreshold >= 0) q.retryFrom = static_cast<uint32_t>(std::min<int64_t>(o.retryThreshold, UINT32_MAX));
+    // (Clients that may not be there never have more than a quarter of the
+    // connections there may be.)
+    if (limits_.maxConnections != 0) {
+      q.retryFrom = std::min(q.retryFrom, static_cast<uint32_t>(std::clamp<uint64_t>(limits_.maxConnections / 4, 1, UINT32_MAX)));
+    }
+    q.congestion = o.congestion == Http3Options::Bbr    ? NGTCP2_CC_ALGO_BBR
+                   : o.congestion == Http3Options::Reno ? NGTCP2_CC_ALGO_RENO
+                                                        : NGTCP2_CC_ALGO_CUBIC;
+    // (Below responseBackpressureLimit in any case: a client that is over that
+    // is closed when it is given more, and must not be over it because the
+    // server gave it more.)
+    h3Mark_ = limits_.writeHighWaterMark;
+    if (limits_.responseBackpressureLimit != 0) h3Mark_ = std::min(h3Mark_, limits_.responseBackpressureLimit);
+    q.idleTimeoutMs = limits_.idleTimeoutMs;
+    q.memory = processMemory();
+    // The budget for receiving a request is the budget for a handshake too,
+    // as it is for TLS over TCP; a handshake that is going to finish does so
+    // in far less than ten seconds.
+    if (limits_.requestTimeoutMs != 0) q.handshakeTimeoutMs = std::min<uint64_t>(q.handshakeTimeoutMs, limits_.requestTimeoutMs);
+
+    quic::Endpoint::Host host;
+    host.user = this;
+    host.admit = [](void* u) {
+      const Server* s = static_cast<Server*>(u);
+      return !s->closeRequested_ && (s->limits_.maxConnections == 0 || s->openConnections() < s->limits_.maxConnections);
+    };
+    host.open = [](void* u, quic::Conn* c) { return static_cast<Server*>(u)->h3Open(c); };
+    host.delivered = [](void* u, quic::Conn* c) { static_cast<Server*>(u)->h3Delivered(static_cast<Connection*>(c->front)); };
+    host.settled = [](void* u, quic::Conn* c) { static_cast<Server*>(u)->h3Settled(static_cast<Connection*>(c->front)); };
+    host.close = [](void* u, quic::Conn* c) { static_cast<Server*>(u)->h3Close(static_cast<Connection*>(c->front)); };
+    // (stopListening() was called and the last client is gone: the port is
+    // given up, as a TCP listener's is at once.)
+    host.idle = [](void* u) { static_cast<Server*>(u)->h3_->close(); };
+    host.closed = [](void* u) {
+      Server* s = static_cast<Server*>(u);
+      delete s->h3_;
+      s->h3_ = nullptr;
+      s->liveHandles_--;
+      s->checkFullyClosed();
+    };
+    const int r = h3_->listen(loop_, q, std::move(h3Tls_), host);
+    if (!h3_->isOpen()) {  // nothing was left behind
+      delete h3_;
+      h3_ = nullptr;
+      return r;
+    }
+    liveHandles_++;  // the endpoint, whatever handles it has
+    if (r != 0) {
+      h3_->close();
+      return r;
+    }
+    if (o.altSvc) {
+      altSvcLine_ = "Alt-Svc: ";
+      if (o.altSvcValue.empty()) altSvcLine_ += "h3=\":" + std::to_string(port) + "\"; ma=86400";
+      else altSvcLine_ += o.altSvcValue;
+      h2AltSvc_.clear();
+      h2::encodeField(h2AltSvc_, "alt-svc", std::string_view(altSvcLine_).substr(9));
+      altSvcLine_ += "\r\n";
+      dateCache_.clear();  // made anew, with the line behind it
+    }
+    return 0;
+  }
+
+  // A QUIC connection begins.
+  h3::Host h3Open(quic::Conn* c) {
+    Connection* front = new Connection();
+    front->server = this;
+    front->proto = 3;
+    front->h3 = c;
+    c->front = front;
+    mem_->quic++;
+    h3::Host host;
+    host.user = front;
+    host.dispatch = [](void* user, h3::Stream& st) {
+      Connection* front = static_cast<Connection*>(user);
+      front->server->h3OnRequest(front, st);
+    };
+    host.aborted = [](void* user, void* held) {
+      static_cast<Connection*>(user)->server->h2OnAborted(static_cast<Connection*>(held));
+    };
+    host.writable = [](void* user, void* held) {
+      static_cast<Connection*>(user)->server->h2OnWritable(static_cast<Connection*>(held));
+    };
+    // A client is not answered further ahead than it can be sent to: past the
+    // write high-water mark its next requests wait (as on HTTP/2, where the
+    // socket's queue says so), as far as their priorities allow (h3::Hold). A
+    // hundred images asked for at once are otherwise a hundred images in
+    // memory for as long as the client takes for them. On a thread that is
+    // over its buffer budget none is answered further ahead than its client
+    // has taken what it was sent (outputBacklogged on the others).
+    host.waits = [](void* user) {
+      Connection* front = static_cast<Connection*>(user);
+      Server* s = front->server;
+      const h3::Session& session = *h3Session(front);
+      if (s->mem_->held > s->mem_->limit && session.owed() > s->heldFree()) return h3::Hold::All;
+      return session.sendable() >= s->h3Mark_ ? h3::Hold::Behind : h3::Hold::No;
+    };
+    return host;
+  }
+
+  void h3OnRequest(Connection* front, h3::Stream& st) {
+    if (front->closing) return;
+    Connection* sc = streamRequest(front, st);
+    sc->h3 = &st;
+    h3Session(front)->hold(st, sc);
+    if (hasEngineRoutes() && tryStaticRoute(sc)) return;
+    if (!batchOn_) {
+      if (cb_.onRequest) cb_.onRequest(cb_.user, sc);
+      return;
+    }
+    h2Batch_.push_back(sc);
+    if (h2Batch_.size() >= kMaxStaged) h2DispatchBatch(front);
+  }
+
+  // The session has handed over everything a read brought.
+  void h3Delivered(Connection* front) {
+    if (!h2Batch_.empty()) h2DispatchBatch(front);
+  }
+  // The connection has sent what it could.
+  void h3Settled(Connection* front) {
+    quic::Conn* q = h3Conn(front);
+    if (q->overLimit) {
+      q->overLimit = false;
+      if (q->leftBehind > limits_.responseBackpressureLimit) return h3_->shut(q, h3::kExcessiveLoad);
+    }
+    if (h3Holds(front)) account(front);
+  }
+  // Whether there is anything about the connection for the budget to count.
+  // (A small request that was answered at once has left nothing behind but
+  // its answer.)
+  bool h3Holds(const Connection* front) const { return front->held != 0 || h3Memory(front) > kHeldFree; }
+  static size_t h3Memory(const Connection* front) { return h3Session(front)->memory() + h3Conn(front)->reorder.bytes(); }
+
+  void h3Detach(Connection* sc) {
+    if (sc->h3 != nullptr && sc->h2Parent != nullptr && sc->h2Parent->h3 != nullptr) {
+      h3Session(sc->h2Parent)->release(*static_cast<h3::Stream*>(sc->h3));
+    }
+    sc->h3 = nullptr;
+  }
+
+  // After a response call.
+  void h3Written(Connection* front) {
+    if (front->closing) return;
+    quic::Conn* q = h3Conn(front);
+    // responseBackpressureLimit is about a client that does not take what it
+    // was sent: one that had more than that waiting when last there was a
+    // chance to send, and is given more. (Not about the size of one answer: no
+    // kernel takes the first part of it here before it is looked at.) It is
+    // closed when this answer and the ones given with it have had theirs, not
+    // from inside the handler's call.
+    if (limits_.responseBackpressureLimit != 0 && q->leftBehind > limits_.responseBackpressureLimit) q->overLimit = true;
+    h3_->wrote(q);
+    if (h3Holds(front)) noteHeld(front);
+  }
+
+  // The connection is over; its session still knows which requests are held.
+  void h3Close(Connection* front) {
+    if (front->closing) return;
+    front->closing = true;
+    if (front->held != 0) release(front);
+    mem_->quic--;
+    pressSeen_.erase(front);
+    streamsTeardown(front, *h3Session(front));
+    // (The session may be in the middle of handing things over: none of them
+    // is a request of ours any more.)
+    h3Session(front)->forgetHeld();
+    front->h3 = nullptr;
+    h2Dead_.push_back(front);  // deleted at the next sweep: a caller up the stack may still be reading it
+  }
+
+  // The header section of a response, as h2Head makes the header block of an
+  // HTTP/2 one. What is used again - a template's section, the Date of the
+  // second - is Huffman-coded, which is paid for once; the rest is not.
+  void h3Head(std::string& out, int status, const std::string& headersBlock, const ResponseTemplate* tpl) {
+    qpack::encodePrefix(out);
+    if (tpl != nullptr) {
+      if (tpl->h3Block.empty()) h3EncodeHead</*Huffman=*/true>(tpl->h3Block, status, headersBlock);
+      out.append(tpl->h3Block);
+    } else {
+      h3EncodeHead</*Huffman=*/false>(out, status, headersBlock);
+    }
+    const std::string& line = dateLine();
+    if (h3DateAt_ != dateCachedAt_ || h3Date_.empty()) {
+      h3Date_.clear();
+      qpack::encodeField(h3Date_, "date", std::string_view(line).substr(6, 29), /*sensitive=*/false, /*huffman=*/true);
+      h3DateAt_ = dateCachedAt_;
+    }
+    out.append(h3Date_);
+  }
+  template <bool Huffman>
+  static void h3EncodeHead(std::string& out, int status, const std::string& headersBlock) {
+    qpack::encodeStatus(out, status);
+    encodeHeaderLines<H3Field<Huffman>>(out, headersBlock);
+  }
+  template <bool Huffman>
+  struct H3Field {
+    static MORO_ALWAYS_INLINE void put(std::string& out, std::string_view name, std::string_view value) {
+      qpack::encodeField(out, name, value, /*sensitive=*/name == "set-cookie", Huffman);
+    }
+  };
+
+  // The sweep's look at the QUIC connections: what each of them holds, for
+  // the buffer budget, and whether its client still takes what it asked for.
+  // (That it says anything at all is QUIC's own business: the idle timeout is
+  // a transport parameter, and the endpoint's deadlines see to it.) Returns
+  // what they hold; the ones to be closed are noted for h3CloseGone().
+  size_t h3Sweep(uint32_t respLimit, bool pressed) {
+    h3_->sweep();
+    size_t sum = 0;
+    const uint64_t now = quic::clockNs() / 1000000;
+    for (quic::Conn* q : h3_->connections()) {
+      Connection* c = static_cast<Connection*>(q->front);
+      h3::Session& session = *q->session;
+      if (limits_.requestTimeoutMs && session.expire(now, limits_.requestTimeoutMs)) h3_->wrote(q);
+      if (session.error() != 0) {  // (its client does not end the streams it was told to)
+        h3Gone_.push_back({c, session.error()});
+        continue;
+      }
+      // Requests kept back because the thread was short of memory: what ended
+      // that may have been another connection, and nothing of this one's.
+      if (session.mayGoOn()) h3_->wrote(q);
+      // Told to go (stopListening) and with nothing left to wait for.
+      if (session.goawaySent() && session.requests() == 0) {
+        if (++q->doneTicks >= 2) h3Gone_.push_back({c, h3::kNoError});
+      } else {
+        q->doneTicks = 0;
+      }
+      c->held = heldBy(c);
+      c->counted = c->held != 0;
+      sum += c->held;
+      // Progress is the client acknowledging some of what it is owed.
+      const bool owes = session.owed() != 0;
+      const bool moved = session.taken() != q->seenTaken;
+      q->seenTaken = session.taken();
+      if (!owes || moved) {
+        q->stuckTicks = 0;
+      } else if (limits_.responseTimeoutMs && ++q->stuckTicks >= respLimit) {
+        h3Gone_.push_back({c, h3::kExcessiveLoad});
+        continue;
+      }
+      // The buffer budget's stall rule (onSweep), for a connection that has
+      // neither taken nor sent anything.
+      if (moved || session.received() != q->seenReceived) q->stallTicks = 0;
+      else if (q->stallTicks != 255) q->stallTicks++;
+      q->seenReceived = session.received();
+      if (pressed && q->stallTicks >= 2 && arriving(c) + session.owed() > kHeldStale && (owes || session.held() == 0)) {
+        mem_->evicted++;
+        h3Gone_.push_back({c, h3::kExcessiveLoad});
+      }
+    }
+    return sum;
+  }
+  void h3CloseGone() {
+    std::vector<H3Gone> gone;
+    gone.swap(h3Gone_);
+    for (const H3Gone& g : gone) {
+      if (!g.conn->closing) h3_->shut(h3Conn(g.conn), g.code);
+    }
+  }
+#endif
 
   // ---- read path ----
 
@@ -3737,7 +4398,7 @@ class Server {
       return;
     }
     // Connection-flood defense: over the cap, accept then immediately close (libuv gives no way to refuse the accept itself).
-    if (s->limits_.maxConnections && s->conns_.size() >= s->limits_.maxConnections) {
+    if (s->tcpFull()) {
       uv_close(reinterpret_cast<uv_handle_t*>(&c->handle), onCloseFree);
       return;
     }
@@ -3829,7 +4490,7 @@ class Server {
       return;  // EAGAIN, a connection that went away, or an error: nothing to accept right now
     }
     // Connection-flood defense: over the cap, accept then close at once.
-    if (limits_.maxConnections && conns_.size() >= limits_.maxConnections) {
+    if (tcpFull()) {
       ::close(fd);
       return;
     }
@@ -4174,8 +4835,9 @@ class Server {
   static constexpr size_t kHeldLeast = 4 * 1024;
   size_t heldFree() const {
     const BufferBudget& m = *mem_;
-    if (m.conns == 0) return kHeldFree;
-    const size_t each = m.limit / m.conns / 2;
+    const size_t conns = size_t{m.conns} + m.quic;
+    if (conns == 0) return kHeldFree;
+    const size_t each = m.limit / conns / 2;
     return each >= kHeldFree ? kHeldFree : (each > kHeldLeast ? each : kHeldLeast);
   }
   // The automatic budget: this fraction of the memory the process may use.
@@ -4330,6 +4992,24 @@ class Server {
       }
       seen.emplace(c, now);
     }
+#if defined(MORO_HTTP3)
+    if (s->h3_ != nullptr) {
+      // The same of QUIC connections, where taken is acknowledged.
+      for (quic::Conn* q : s->h3_->connections()) {
+        Connection* c = static_cast<Connection*>(q->front);
+        const size_t owes = static_cast<size_t>(q->session->owed());
+        if (owes <= free) continue;
+        PressSeen now;
+        now.sent = q->session->taken();
+        const auto was = s->pressSeen_.find(c);
+        if (was != s->pressSeen_.end() && was->second.sent == now.sent) {
+          now.looks = static_cast<uint8_t>(was->second.looks + 1);
+          if (now.looks >= 2) stuck.emplace_back(owes, c);
+        }
+        seen.emplace(c, now);
+      }
+    }
+#endif
     s->pressSeen_.swap(seen);
     if (stuck.empty()) return;
     std::sort(stuck.begin(), stuck.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
@@ -4337,6 +5017,16 @@ class Server {
       if (mem.held <= mem.limit || s->closeRequested_) break;
       // Closing one runs application code (onAborted, a WebSocket's close),
       // which may have closed others of the list.
+#if defined(MORO_HTTP3)
+      // (One of QUIC's that is closed is still there to look at until the
+      // next sweep.)
+      if (c->proto == 3) {
+        if (c->closing) continue;
+        mem.evicted++;
+        s->h3_->shut(h3Conn(c), h3::kExcessiveLoad);
+        continue;
+      }
+#endif
       if (s->conns_.find(c) == s->conns_.end() || c->closing) continue;
       mem.evicted++;
       if (c->isWebSocket) s->wsGone(c);
@@ -4513,6 +5203,9 @@ class Server {
   // What `c` holds in buffers for its peer (see above). A handful of loads:
   // capacities, which is what is allocated, not sizes.
   size_t heldBy(Connection* c) {
+#if defined(MORO_HTTP3)
+    if (c->proto == 3) return h3Memory(c);
+#endif
     size_t n = c->pendingWrites > 0 ? tOutputHeld(c) : 0;
     if (c->h2 != nullptr) return n + c->h2->memory();
     if (c->isWebSocket) return n + (c->wsParser != nullptr ? c->wsParser->memory() : 0);
@@ -4539,6 +5232,9 @@ class Server {
   // reassembled, an HTTP/2 session's bodies in flight, header block and kept
   // input.
   size_t arriving(const Connection* c) const {
+#if defined(MORO_HTTP3)
+    if (c->proto == 3) return h3Session(c)->arriving() + h3Conn(c)->reorder.bytes();
+#endif
     if (c->h2 != nullptr) return c->h2->arriving();
     if (c->isWebSocket) return c->wsParser != nullptr ? c->wsParser->arriving() : 0;
     const ReqState* rq = c->rq;
@@ -4552,6 +5248,9 @@ class Server {
   // owed(): the response bytes the peer has not taken - the transport's
   // write queue, and what HTTP/2 flow control holds back.
   size_t owed(Connection* c) {
+#if defined(MORO_HTTP3)
+    if (c->proto == 3) return static_cast<size_t>(h3Session(c)->owed());
+#endif
     size_t n = c->pendingWrites > 0 ? tOutputHeld(c) : 0;
     if (c->h2 != nullptr) n += c->h2->heldBytes();
     return n;
@@ -4660,6 +5359,9 @@ class Server {
   void shed(Connection* c) {
     if (c->closing) return;
     mem_->shed++;
+#if defined(MORO_HTTP3)
+    if (c->proto == 3) return h3_->shut(h3Conn(c), h3::kExcessiveLoad);
+#endif
     if (c->isWebSocket) {
       if (c->wsClosing || (c->pendingWrites > 0 && tOutputHeld(c) > kHeldFree)) {
         wsGone(c);
@@ -5009,7 +5711,13 @@ class Server {
               flight.swap(cipherOut);
               s->tlsAnswer(c, std::move(flight));
             }
-            if (!c->closing) s->dispatchPlaintext(c, d, n);
+            if (c->closing) return;
+#if defined(__linux__)
+            // What an earlier record of this read was answered with goes
+            // before the handlers of this one run.
+            s->heldFirst(c);
+#endif
+            s->dispatchPlaintext(c, d, n);
           },
           cipherOut);
       if (!c->closing && !cipherOut.empty())
@@ -5250,7 +5958,7 @@ class Server {
     if (outerCorked) return;  // the enclosing dispatch loop flushes and closes
     c->corked = false;
     if (c->closing) return;   // torn down mid-batch: whatever was corked is moot
-    flushCork(c);
+    flushTail(c);
     if (c->batchClose && !c->closing) {
       if (c->pendingWrites == 0) closeAfterResponse(c);
       else c->closeAfterFlush = true;
@@ -5563,10 +6271,12 @@ class Server {
   }
 
   // The plain-shape reply for the route in c->rq->fastStatic / c->rq->fastParam:
-  // framed from the route cache into corkBuf and written at once. (Holding
-  // a readiness round's replies and sending them in one burst was measured
-  // too: it wakes the client less often but leaves the server idle until
-  // the clients answer the burst, and lost 3-13% throughput at every load.)
+  // framed from the route cache into corkBuf and written at once - or held
+  // with the rest of its batch, like any reply (EpollLoop, "Batches"). (Not
+  // with the whole turn: holding all of a readiness round's replies and
+  // sending them in one burst was measured in 1.1.10. It wakes the client
+  // less often but leaves the server idle until the clients answer the
+  // burst, and lost 3-13% throughput at every load.)
   void answerPlain(Connection* c) {
     c->isHead = false;
     c->reqKeepAlive = true;
@@ -5574,7 +6284,7 @@ class Server {
     c->requestTicks = 0;
     appendPlainFrame(c);
     resetResponseState(c);
-    flushCork(c);
+    flushTail(c);
   }
 
   static const std::string& emptyHeaders() {
@@ -5638,7 +6348,13 @@ class Server {
 #if defined(__linux__)
       if (kind_ != TransportKind::Uv) {
         // Nothing of ours is queued for this fd (pendingWrites == 0): the FIN
-        // can go synchronously.
+        // can go synchronously. Unless something was held for it and did not
+        // all go: then the FIN waits for the queue after all.
+        if (!heldFirst(c)) {
+          c->closeAfterFlush = true;
+          c->inputClosed = true;
+          return;
+        }
         const int fd = kind_ == TransportKind::Uring ? c->ring.fd : c->ep.fd;
         if (fd < 0 || ::shutdown(fd, SHUT_WR) != 0) {
           doClose(c);
@@ -5855,6 +6571,9 @@ class Server {
     void* user = onClosedUser_;
     for (ReqState* rq : rqPool_) delete rq;
     rqPool_.clear();
+    h2Reap();
+    for (Connection* sc : h2Free_) delete sc;  // request objects kept for reuse
+    h2Free_.clear();
     delete this;
     if (cb) cb(user);
   }
@@ -6111,10 +6830,16 @@ class Server {
           overdue.push_back(c);
       }
     }
+#if defined(MORO_HTTP3)
+    if (s->h3_ != nullptr) heldSum += s->h3Sweep(respLimit, pressed);
+#endif
     // What this server's connections hold is now exactly what was just
     // counted; the connections closed below take their own counts out.
     mem.held += heldSum - s->heldSum_;
     s->heldSum_ = heldSum;
+#if defined(MORO_HTTP3)
+    if (s->h3_ != nullptr) s->h3CloseGone();
+#endif
     // Mutations deferred: sendErrorAndClose/doClose can erase from conns_ (synchronously on a uv_write failure), which would invalidate the loop.
     for (Connection* c : stale) s->doClose(c);
     for (Connection* c : overdue) {
@@ -6146,11 +6871,24 @@ class Server {
     return reason;
   }
 
+#if defined(__linux__)
+  // Before anything reaches the connection's socket: what is held for it
+  // goes first (EpollLoop, "Batches"). False when there was something and the
+  // socket did not take all of it: the rest is queued, and what was to follow
+  // has to queue behind it. Sends and queues, and does nothing else.
+  MORO_ALWAYS_INLINE bool heldFirst(Connection* c) {
+    if (kind_ != TransportKind::Epoll || c->ep.heldAt == 0) [[likely]] return true;
+    epoll_->sendHeldOf(c);
+    return c->ep.pendingBytes == 0;
+  }
+#endif
+
   // Synchronous non-blocking write of one buffer: bytes written (>= 0),
   // UV_EAGAIN when the socket would block, or a negative errno.
   int tTryWrite(Connection* c, const char* p, size_t n) {
 #if defined(__linux__)
     if (kind_ != TransportKind::Uv) {
+      if (!heldFirst(c)) return UV_EAGAIN;
       const int fd = kind_ == TransportKind::Uring ? c->ring.fd : c->ep.fd;
       ssize_t r = ::send(fd, p, n, MSG_DONTWAIT | MSG_NOSIGNAL);
       if (r >= 0) return static_cast<int>(r);
@@ -6169,6 +6907,7 @@ class Server {
   long tTryWrite2(Connection* c, const char* a, size_t an, const char* b, size_t bn, bool more) {
 #if defined(__linux__)
     if (kind_ != TransportKind::Uv) {
+      if (!heldFirst(c)) return UV_EAGAIN;
       const int fd = kind_ == TransportKind::Uring ? c->ring.fd : c->ep.fd;
       const int flags = MSG_DONTWAIT | MSG_NOSIGNAL | (more ? MSG_MORE : 0);
       ssize_t r;
@@ -6202,6 +6941,7 @@ class Server {
                   const char* t, size_t tn) {
 #if defined(__linux__)
     if (kind_ != TransportKind::Uv) {
+      if (!heldFirst(c)) return UV_EAGAIN;
       const int fd = kind_ == TransportKind::Uring ? c->ring.fd : c->ep.fd;
       struct iovec iov[3];
       size_t n = 0;
@@ -6243,6 +6983,7 @@ class Server {
 #if defined(__APPLE__) || defined(__linux__)
     int fd = -1;
 #if defined(__linux__)
+    if (!heldFirst(c)) return UV_EAGAIN;
     if (kind_ == TransportKind::Uring) fd = c->ring.fd;
     else if (kind_ == TransportKind::Epoll) fd = c->ep.fd;
     else
@@ -6403,6 +7144,10 @@ class Server {
       return;
     }
     if (kind_ == TransportKind::Epoll) {
+      // Nothing stays held for a connection that is going. (Its socket is open
+      // until the close callback, so the batch's end would still reach it;
+      // this way no write that is held names a connection that is closed.)
+      heldFirst(c);
       epollCloseConn(c);
       return;
     }
@@ -6631,7 +7376,8 @@ class Server {
     handoff::Member& me = *hand_;
     uint32_t room = UINT32_MAX;
     if (limits_.maxConnections) {
-      room = conns_.size() < limits_.maxConnections ? static_cast<uint32_t>(limits_.maxConnections - conns_.size()) : 0;
+      const size_t taken = tcpTaken();
+      room = taken < limits_.maxConnections ? static_cast<uint32_t>(limits_.maxConnections - taken) : 0;
     }
     me.active.store(active, std::memory_order_relaxed);
     me.busy.store(busy, std::memory_order_relaxed);
@@ -6742,7 +7488,8 @@ class Server {
 #if defined(__linux__)
     if (kind_ == TransportKind::Epoll) {
       return c->ep.state == 1 && !c->ep.wantOut && !c->ep.eofSeen && !c->ep.inFlush && !c->ep.completionPending &&
-             !c->ep.writeError && c->ep.wqHead == nullptr && c->ep.pendingBytes == 0 && c->ep.recvFlags == 0;
+             !c->ep.writeError && c->ep.wqHead == nullptr && c->ep.pendingBytes == 0 && c->ep.recvFlags == 0 &&
+             c->ep.heldAt == 0;
     }
     if (kind_ == TransportKind::Uring) {
       // Reading through its multishot receive, which is in flight and not
@@ -7482,7 +8229,7 @@ class Server {
       const int fd = res;
       if (closeRequested_ || listenerClosed_) {
         ::close(fd);
-      } else if (limits_.maxConnections && conns_.size() >= limits_.maxConnections) {
+      } else if (tcpFull()) {
         // Connection-flood defense: accept then close, as the uv arm does.
         ::close(fd);
       } else {
@@ -8105,6 +8852,7 @@ class Server {
       const char* e = getenv("MORO_ENGINE_SERVE_ORDER");
       if (e && strcmp(e, "arrival") == 0) order = Order::Arrival;
       else if (e && strcmp(e, "auto") == 0) autoOrder = true;
+      if (!batchingAllowed()) batches.turnOff();
       const char* d = getenv("MORO_ENGINE_SERVE_DEBUG");
       debug = d && *d && *d != '0';
       if (debug) fastTurn = 0;
@@ -8203,6 +8951,9 @@ class Server {
       u->spin.data = u;
       uv_idle_init(loop, &u->spin);
       uv_unref(reinterpret_cast<uv_handle_t*>(&u->spin));
+      u->heldPrepare.data = u;
+      uv_prepare_init(loop, &u->heldPrepare);
+      uv_unref(reinterpret_cast<uv_handle_t*>(&u->heldPrepare));
       u->emfileFd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
       s = u;
       return u;
@@ -8314,6 +9065,11 @@ class Server {
       std::vector<Connection*> list;
       takeTurnList(list);
       orderTurnList(list);
+      if (const size_t part = batchPart(list.size())) {
+        serveBatches(list, part, UINT64_MAX);
+        returnTurnList(list);
+        return;
+      }
       for (Connection* c : list) {
         const int events = takeReady(c);
         if (c->ep.state < 2) c->server->epollOnConn(c, events);
@@ -8347,11 +9103,15 @@ class Server {
       } else {
         orderTurnList(list);
         if (sliceTurn != iteration) beginSlice();
-        for (; i < n; i++) {
-          if ((i & (kSliceCheck - 1)) == kSliceCheck - 1 && sliceOver(sliceEnd)) break;
-          Connection* c = list[i];
-          const int events = takeReady(c);
-          if (c->ep.state < 2) c->server->epollServe(c, events);
+        if (const size_t part = batchPart(n)) {
+          i = serveBatches(list, part, sliceEnd);
+        } else {
+          for (; i < n; i++) {
+            if ((i & (kSliceCheck - 1)) == kSliceCheck - 1 && sliceOver(sliceEnd)) break;
+            Connection* c = list[i];
+            const int events = takeReady(c);
+            if (c->ep.state < 2) c->server->epollServe(c, events);
+          }
         }
         if (i < n) {
           sliceCut = true;
@@ -8369,6 +9129,220 @@ class Server {
         }
       }
       returnTurnList(list);
+    }
+
+    // ---- Batches ----
+    //
+    // The sockets of a turn are served in batches when there are enough of
+    // them: what each is answered with is held, and sent when the batch is
+    // done (src/turn_batch.h says why, how large a batch is and how long
+    // anything may be held).
+    //
+    // What is held is what a dispatch ends with (Server::flushTail): the
+    // corked output of the connection being served, once the handlers of what
+    // was read from it have returned; over TLS, the reply that would have been
+    // sent by itself (Server::tlsHold). It is one write a connection at a
+    // time, small (HeldWrites::kLargest), with nothing queued ahead of it and
+    // the connection going on after it. Everything else is sent as it is
+    // written, as it is on a turn without batches: what a handler writes to
+    // other connections - a message to every WebSocket of a room, the answer
+    // to a request that was waiting for this one - and what it streams over
+    // TLS, none of which a handler that goes on working may keep waiting.
+    //
+    // A write that is held has been written, as far as everything above the
+    // transport can tell, exactly as if the socket had taken it: the response
+    // is complete, the connection may come to rest, its next request may be
+    // read. What the socket then does not take is queued, and what it refuses
+    // the queue finds out, on a clean stack, which is where a refused write
+    // has always been acted on. One rule keeps that true: whatever else is
+    // done with a socket, what is held for it goes first (Server::heldFirst,
+    // in every write, ahead of the queue, the FIN and the close). That only
+    // ever sends or queues bytes: no connection is closed and no application
+    // code runs in it, so a write that starts with it still has the buffer it
+    // was given when it goes on.
+    //
+    // Nothing is held outside serveBatches(), so nothing is left behind when
+    // it returns. It can be left early in two ways that leave the process
+    // able to do something about it, and what is held goes then. A process
+    // that ends inside a handler (process.exit, an error nothing catches)
+    // sends it on its way out (flushForThread, which the binding registers
+    // with node::AtExit). And a handler that turns the event loop itself - an
+    // addon that makes an asynchronous call look synchronous does - may be
+    // waiting for something that waits for one of those responses: they go
+    // before such a loop polls (onHeldPrepare). A process that is killed, or
+    // aborts, takes them with it: the responses of the sockets served just
+    // before, one batch at the most.
+    //
+    // MORO_ENGINE_TURN_BATCH=0 serves every turn a socket at a time. So does
+    // a host where reading the clock costs a system call or more: it is read
+    // once a socket here (batchingAllowed).
+    TurnBatches batches;
+    HeldWrites<Connection> writes;
+    Connection* serving = nullptr;  // the socket of a batch that is being served
+    bool sending = false;           // sendHeld() is on the stack: nothing is held meanwhile
+    bool batching = false;          // serveBatches() is on the stack
+    uv_prepare_t heldPrepare;       // active while it is
+    bool heldPrepareClosed = false;
+    uint64_t batchCount = 0;        // batches served (probe)
+    uint64_t batchHeld = 0;         // writes that were held in them
+    uint64_t batchEarly = 0;        // times what was held went before its batch was done: its time was up
+
+    static bool batchingAllowed() {
+      static const bool on = [] {
+        const char* e = getenv("MORO_ENGINE_TURN_BATCH");
+        if (e && (e[0] == '0' || e[0] == 'n' || e[0] == 'N' || e[0] == 'f' || e[0] == 'F')) return false;
+        // Some twenty nanoseconds where the C library reads the clock by
+        // itself. The least of a few looks: one may have been interrupted.
+        uint64_t least = UINT64_MAX;
+        for (int i = 0; i < 16; i++) {
+          const uint64_t a = uv_hrtime();
+          const uint64_t b = uv_hrtime();
+          if (b - a < least) least = b - a;
+        }
+        return least < 250;
+      }();
+      return on;
+    }
+
+    // How many sockets each batch of a turn with `ready` of them takes; 0: the
+    // turn is served a socket at a time.
+    MORO_ALWAYS_INLINE size_t batchPart(size_t ready) {
+#if defined(MORO_ENGINE_TEST_FAULTS)
+      // Test builds only: with MORO_ENGINE_TEST_BATCH_ALL=1 in the environment
+      // every turn is, a single socket's included and whatever the account
+      // says. Most tests have a connection or two, and would run with nothing
+      // ever held.
+      static const bool all = [] {
+        const char* e = std::getenv("MORO_ENGINE_TEST_BATCH_ALL");
+        return e && *e && *e != '0' && batchingAllowed();
+      }();
+      if (all) return ready < 2 * TurnBatches::kMost ? (ready + 1) / 2 : TurnBatches::kMost;
+#endif
+      return batches.part(ready);
+    }
+
+    // Serves the turn's list in batches of `part` sockets, until all are
+    // served or the turn's slice is over (`until`, in milliseconds of
+    // uv_hrtime; looked at after each batch). Returns how many were served.
+    MORO_NOINLINE size_t serveBatches(const std::vector<Connection*>& list, size_t part, uint64_t until) {
+      const size_t n = list.size();
+      size_t i = 0;
+      const bool outer = !batching;  // (not one inside a loop that a handler turns)
+      batching = true;
+      if (outer) uv_prepare_start(&heldPrepare, onHeldPrepare);
+      while (i < n) {
+        const size_t end = n - i < part ? n : i + part;
+        batches.begin(n, uv_hrtime());
+        batchCount++;
+        for (; i < end; i++) {
+          Connection* c = list[i];
+          const int events = takeReady(c);
+          if (c->ep.state >= 2) continue;
+          // What its handlers do after they have answered, its own response
+          // waits for too when it is one that a turn without batches would
+          // have sent by then: over TLS as it is given, to a WebSocket before
+          // the continuations of its handlers run.
+          const bool own = c->tls != nullptr || c->isWebSocket;
+          const size_t before = writes.waiting();
+          serving = c;
+          c->server->epollServe(c, events);
+          serving = nullptr;
+          const size_t held = writes.waiting();
+          const bool due = batches.served(uv_hrtime(), before + (own && held > before ? 1 : 0), held);
+          if (due) batchEarly++;
+          if (due || !writes.roomy()) {
+            sendHeld();
+            batches.resume(uv_hrtime());
+          }
+        }
+        sendHeld();
+        if (batches.at() / 1000000 >= until) break;
+      }
+      batching = !outer;
+      if (outer) uv_prepare_stop(&heldPrepare);
+      return i;
+    }
+
+    // Whether a write for `c` can be held now, if it is no larger than
+    // kLargest. Not a second one, and not without room for it: a read of
+    // hundreds of TLS records ends hundreds of dispatches in one service, each
+    // with something to hold once the one before it has gone.
+    bool canHold(const Connection* c) {
+      if (c->ep.heldAt != 0 || sending) return false;
+      if (writes.waiting() == 0) writes.clear();  // all of it has gone: the room is free again
+      return writes.roomy();
+    }
+    // `p`, all that `c` is answered with for now, is held. False when it
+    // cannot be, or is more than is worth holding: the caller writes it.
+    bool hold(Connection* c, const char* p, size_t n) {
+      if (!HeldWrites<Connection>::holds(n) || !canHold(c)) return false;
+      c->ep.heldAt = writes.add(c, p, n);
+      return c->ep.heldAt != 0;
+    }
+
+    // Everything that is held goes, in the order it was given. Never from
+    // inside a write: a connection that goes over its limit here is closed,
+    // and with notifications delivered in place (MORO_ENGINE_NOTIFY=sync)
+    // that runs application code, which may write to connections whose turn
+    // has not come (theirs then goes first, like anything held ahead of a
+    // write). It is called between sockets, and by a handler that turns the
+    // loop or ends the process, which is not in the middle of a write either.
+    MORO_NOINLINE void sendHeld() {
+      const size_t count = writes.waiting();
+      if (count != 0) {
+        // (Application code that a close runs from here may answer the request
+        // whose handler turned the loop, and that one's connection is being
+        // served: its answer is not to join what this goes through.)
+        sending = true;
+        for (size_t i = 0; i < writes.pieces(); i++) {
+          Connection* c = writes.piece(i).to;
+          if (c == nullptr) continue;
+          sendHeldOf(c);
+          const size_t limit = c->server->limits_.responseBackpressureLimit;
+          if (limit != 0 && c->ep.pendingBytes > limit && !c->isWebSocket) c->server->doClose(c);
+        }
+        sending = false;
+        batches.sent(count);
+      }
+      writes.clear();
+    }
+    // What is held for `c` goes to its socket, and what the socket does not
+    // take of it to its queue.
+    MORO_NOINLINE void sendHeldOf(Connection* c) {
+      const HeldWrites<Connection>::Piece piece = writes.take(c->ep.heldAt);
+      c->ep.heldAt = 0;
+      batchHeld++;
+      const char* p = writes.bytes(piece);
+#if defined(MORO_ENGINE_TEST_FAULTS)
+      const ssize_t r = ::send(c->ep.fd, p, std::min<size_t>(piece.len, testHeldSend()), MSG_DONTWAIT | MSG_NOSIGNAL);
+#else
+      const ssize_t r = ::send(c->ep.fd, p, piece.len, MSG_DONTWAIT | MSG_NOSIGNAL);
+#endif
+      if (r == static_cast<ssize_t>(piece.len)) return;
+      // (To a connection being closed, what its socket takes at once is all
+      // that is given.)
+      if (c->closing) return;
+      const size_t gone = r > 0 ? static_cast<size_t>(r) : 0;
+      c->server->queueUnsent(c, std::string(p + gone, piece.len - gone));
+    }
+
+#if defined(MORO_ENGINE_TEST_FAULTS)
+    // Test builds only: with MORO_ENGINE_TEST_HELD_SEND=N in the environment
+    // a socket takes N bytes of a held write and no more, as one whose send
+    // buffer is nearly full does.
+    static size_t testHeldSend() {
+      static const size_t most = [] {
+        const char* e = std::getenv("MORO_ENGINE_TEST_HELD_SEND");
+        return e && *e ? static_cast<size_t>(std::strtoul(e, nullptr, 10)) : SIZE_MAX;
+      }();
+      return most;
+    }
+#endif
+
+    static void onHeldPrepare(uv_prepare_t* h) { static_cast<EpollLoop*>(h->data)->sendHeld(); }
+    // The process (or the thread) is ending from inside a handler.
+    static void flushForThread() {
+      if (EpollLoop* u = loopSlots().epoll) u->sendHeld();
     }
 
     // ---- time slice ----
@@ -8740,7 +9714,8 @@ class Server {
       u->settle();
       uv_close(reinterpret_cast<uv_handle_t*>(&u->check), onCheckClosed);
       uv_close(reinterpret_cast<uv_handle_t*>(&u->spin), onSpinClosed);
-      while (!u->checkClosed || !u->spinClosed) uv_run(u->loop, UV_RUN_ONCE);
+      uv_close(reinterpret_cast<uv_handle_t*>(&u->heldPrepare), onHeldPrepareClosed);
+      while (!u->checkClosed || !u->spinClosed || !u->heldPrepareClosed) uv_run(u->loop, UV_RUN_ONCE);
       if (u->emfileFd >= 0) ::close(u->emfileFd);
       delete u;
     }
@@ -8749,6 +9724,9 @@ class Server {
     }
     static void onSpinClosed(uv_handle_t* h) {
       static_cast<EpollLoop*>(h->data)->spinClosed = true;
+    }
+    static void onHeldPrepareClosed(uv_handle_t* h) {
+      static_cast<EpollLoop*>(h->data)->heldPrepareClosed = true;
     }
   };
 
@@ -8832,8 +9810,7 @@ class Server {
         }
         break;  // EAGAIN or an error: nothing more to accept right now
       }
-      if (closeRequested_ || listenerClosed_ ||
-          (limits_.maxConnections && conns_.size() >= limits_.maxConnections)) {
+      if (closeRequested_ || listenerClosed_ || tcpFull()) {
         ::close(fd);
         continue;
       }
@@ -8959,6 +9936,7 @@ class Server {
   }
 
   void epollQueueWrite(Connection* c, WriteReq* wr) {
+    heldFirst(c);  // (it was written before this)
     wr->next = nullptr;
     if (c->ep.wqTail) static_cast<WriteReq*>(c->ep.wqTail)->next = wr;
     else c->ep.wqHead = wr;
@@ -9301,10 +10279,30 @@ class Server {
   std::string h2Block_;                  // header block under construction
   std::string h2Date_;                   // the Date field, encoded; rebuilt with the Date cache
   time_t h2DateAt_ = 0;
+  // The lines every HTTP/1 response begins its header with: Date and, where
+  // there is HTTP/3 beside it, Alt-Svc.
+  std::string altSvcLine_;
+  std::string h2AltSvc_;  // the same, encoded for HTTP/2 (h2Head)
+  static constexpr uint8_t kAltSvcResponses = 16;
+  bool udpRefused_ = false;  // listen() failed on the UDP side
   const std::string& dateLine() {
-    refreshHttpDateLine(dateCache_, dateCachedAt_);
+    if (refreshHttpDateLine(dateCache_, dateCachedAt_)) [[unlikely]] dateCache_ += altSvcLine_;
     return dateCache_;
   }
+
+  // HTTP/3 (see the "HTTP/3" section).
+#if defined(MORO_HTTP3)
+  quic::Endpoint* h3_ = nullptr;
+  size_t h3Mark_ = 0;  // bytes a client has waiting before its next requests do
+  TlsContext h3Tls_;                     // until the endpoint has it
+  struct H3Gone {
+    Connection* conn;
+    uint64_t code;
+  };
+  std::vector<H3Gone> h3Gone_;           // to be closed when the sweep has gone through them all
+  std::string h3Date_;                   // as h2Date_
+  time_t h3DateAt_ = 0;
+#endif
 #if !defined(_WIN32)
   // One receive buffer per loop, shared by every connection (see onAlloc).
   std::unique_ptr<char[]> readBuf_;

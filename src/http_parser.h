@@ -166,6 +166,27 @@ struct Http2Options {
   uint32_t headerTableSize = 0;       // 4,096
 };
 
+// HTTP/3 (quic.h, http3.h), opt-in via serve() options.http3: beside the TLS
+// listener, on the UDP port of the same number. It needs `ssl` and the binary
+// that carries BoringSSL. Zero (or -1 where zero means something) is the
+// engine's default.
+struct Http3Options {
+  bool enabled = false;
+  uint32_t maxConcurrentStreams = 0;   // 256 requests at once on a connection
+  uint32_t initialWindowSize = 0;      // 1 MiB of request body per request ahead of its being read
+  uint32_t connectionWindowSize = 0;   // 8 MiB for the connection
+  uint32_t maxHeaderListSize = 0;      // maxHeadSize
+  int64_t qpackMaxTableCapacity = -1;  // 4,096; 0: no dynamic table
+  int64_t retryThreshold = -1;         // 256 handshakes under way; 0: every client proves its address first
+  uint32_t socketBufferSize = 0;       // 4 MiB asked of the system, each way
+  enum Congestion : uint8_t { Cubic, Reno, Bbr } congestion = Cubic;
+  // The Alt-Svc field HTTP/1.1 and HTTP/2 responses carry, which is how a
+  // browser learns that there is an HTTP/3 server. Empty: the port the server
+  // is bound to, for a day.
+  bool altSvc = true;
+  std::string altSvcValue;
+};
+
 struct HttpLimits {
   size_t maxHeadSize = 64 * 1024;  // request line + all headers
   size_t maxHeaders = 100;
@@ -217,6 +238,7 @@ struct HttpLimits {
   // WebSocket permessage-deflate (RFC 7692), opt-in. Off by default preserves the "compression declined" posture; enabling it is an app decision.
   PmdOptions wsDeflate{};
   Http2Options http2{};
+  Http3Options http3{};
 };
 
 // Limits for a default-constructed parser. Servers pass their own HttpLimits,

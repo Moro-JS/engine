@@ -20,14 +20,15 @@
 //   --dry-run       show everything that WOULD happen, change nothing
 //   --no-push       commit + tag locally, but don't push (push later yourself)
 //   --skip-checks   skip the build + smoke gate (not recommended)
-//   --allow-stale-tls   release although the pinned BoringSSL is stale or could
-//                       not be checked (not recommended; say why in the note)
+//   --allow-stale-tls   release although the pinned BoringSSL or ngtcp2 is stale
+//                       or could not be checked (not recommended; say why in
+//                       the note)
 //
 // What it does, in order:
 //   1. Safety gates: clean working tree, on main, the release note
 //      changelog/vX.Y.Z.md present and indexed in CHANGELOG.md, the pinned
-//      BoringSSL not stale (tools/boringssl.mjs check), --skip-checks-able
-//      build+smoke.
+//      BoringSSL and ngtcp2 not stale (tools/boringssl.mjs check,
+//      tools/ngtcp2.mjs check), --skip-checks-able build+smoke.
 //   2. Bumps the version EVERYWHERE it lives: the meta package + its exact
 //      optionalDependencies pins, all 7 platform packages, the monorepo root,
 //      and the kEngineVersion fallback in src/binding.cpp.
@@ -46,7 +47,8 @@ import { execSync } from 'node:child_process';
 import { readFileSync, writeFileSync, readdirSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { checkPin } from './boringssl.mjs';
+import { checkPin as checkBoringSsl } from './boringssl.mjs';
+import { checkPin as checkNgtcp2 } from './ngtcp2.mjs';
 import { parseVersion, compareVersions } from './version.mjs';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -134,28 +136,35 @@ if (!existsSync(notesPath)) die(`changelog/${noteName} is missing - write the re
 if (!readFileSync(join(root, 'CHANGELOG.md'), 'utf8').includes(`changelog/${noteName}`))
   die(`CHANGELOG.md has no entry for v${nextVersion.core} - add its line at the top of the list`);
 
-// A release ships BoringSSL inside half its binaries, and that copy is the
-// only one its users get: no release goes out on a pin that upstream has
-// moved past for longer than the roll cadence. This is the gate on a
-// developer's machine; the scheduled workflow (boringssl-roll.yml) has
-// normally tested the newer snapshot already and said that it is ready.
-try {
-  const tlsPin = checkPin();
-  if (tlsPin.stale) {
-    const msg =
-      `the pinned BoringSSL ${tlsPin.pin.tag} is ${tlsPin.ageDays} days old and upstream is at ${tlsPin.latest.tag}.\n` +
-      `  node tools/boringssl.mjs roll && node tools/build.mjs && npm test\n` +
-      `then commit tools/boringssl.json and release.`;
-    if (!allowStaleTls) die(msg);
+// A release ships BoringSSL and ngtcp2 inside half its binaries, and those
+// copies are the only ones its users get: no release goes out on a pin that
+// upstream has moved past for longer than the roll cadence. This is the gate
+// on a developer's machine; the scheduled workflows (boringssl-roll.yml,
+// ngtcp2-roll.yml) have normally tested the newer one already and said that it
+// is ready.
+for (const [name, tool, check] of [
+  ['BoringSSL', 'boringssl', checkBoringSsl],
+  ['ngtcp2', 'ngtcp2', checkNgtcp2],
+]) {
+  try {
+    const at = check();
+    if (at.stale) {
+      const msg =
+        `the pinned ${name} ${at.pin.tag} is ${at.ageDays} days old and upstream is at ${at.latest.tag}.\n` +
+        `  node tools/${tool}.mjs roll && node tools/build.mjs && npm test\n` +
+        `then commit tools/${tool}.json and release.`;
+      if (!allowStaleTls) die(msg);
+      console.warn(`WARNING (--allow-stale-tls): ${msg}\n`);
+    } else {
+      console.log(`bundled: ${name} ${at.pin.tag}, ${at.ageDays} days old` + (at.behind ? `, upstream is at ${at.latest.tag} (inside the ${at.maxAgeDays}-day window)` : ', upstream\'s newest'));
+    }
+  } catch (err) {
+    const msg = `could not check the ${name} pin against upstream: ${err.message}`;
+    if (!allowStaleTls) die(`${msg}\n  (needs network access to the upstream repository; --allow-stale-tls releases without the check)`);
     console.warn(`WARNING (--allow-stale-tls): ${msg}\n`);
-  } else {
-    console.log(`bundled TLS: BoringSSL ${tlsPin.pin.tag}, ${tlsPin.ageDays} days old` + (tlsPin.behind ? `, upstream is at ${tlsPin.latest.tag} (inside the ${tlsPin.maxAgeDays}-day window)` : ', upstream\'s newest') + '\n');
   }
-} catch (err) {
-  const msg = `could not check the BoringSSL pin against upstream: ${err.message}`;
-  if (!allowStaleTls) die(`${msg}\n  (needs network access to the upstream repository; --allow-stale-tls releases without the check)`);
-  console.warn(`WARNING (--allow-stale-tls): ${msg}\n`);
 }
+console.log('');
 
 if (!skipChecks) {
   console.log('build + smoke gate (skip with --skip-checks):');

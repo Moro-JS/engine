@@ -33,6 +33,7 @@ import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import os from 'os';
 import { ensureBoringSsl, prelinkBoringSsl, llvmTool } from './boringssl.mjs';
+import { ensureNgtcp2, prelinkNgtcp2 } from './ngtcp2.mjs';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const buildDir = join(root, 'build');
@@ -320,8 +321,9 @@ function which(bin) {
 }
 
 // `bssl` is what ensureBoringSsl() returned for the BoringSSL binary, null for
-// the one that links the host node's OpenSSL.
-function compile({ includeDir, abi, arch, sanitize, libFile = null, fastApi = false, pgo = '', pgoDir = '', pgoProfile = '', outDir = buildDir, bssl = null }) {
+// the one that links the host node's OpenSSL; `quic` is what ensureNgtcp2()
+// returned for the same binary (HTTP/3 is in that one only).
+function compile({ includeDir, abi, arch, sanitize, libFile = null, fastApi = false, pgo = '', pgoDir = '', pgoProfile = '', outDir = buildDir, bssl = null, quic = null }) {
   mkdirSync(outDir, { recursive: true });
   const output = join(outDir, `moro_engine_${platform}_${arch}${libcTag()}_${abi}${bssl ? '_boringssl' : ''}.node`);
   const sources = [join(root, 'src', 'binding.cpp')];
@@ -421,6 +423,7 @@ function compile({ includeDir, abi, arch, sanitize, libFile = null, fastApi = fa
     // The version is passed as a bare token (src/tls.h stringifies it): no
     // quoting to get right on three command lines.
     ...(bssl ? [`-I${bssl.includeDir}`, `-DMORO_BORINGSSL_VERSION=${bssl.tag}`] : []),
+    ...(quic ? [...quic.includeDirs.map(d => `-I${d}`), '-DMORO_HTTP3=1', '-DNGTCP2_STATICLIB', `-DMORO_NGTCP2_VERSION=${quic.tag}`] : []),
     `-I${includeDir}`,
     '-DBUILDING_NODE_EXTENSION',
     // V8 fast-call targets (src/fast_api.h) compile in only when the per-tag
@@ -455,7 +458,7 @@ function compile({ includeDir, abi, arch, sanitize, libFile = null, fastApi = fa
       sdk,
       // The libraries are compiled with hidden visibility, so their symbols
       // are bound inside the bundle at link time and none is exported.
-      ...(bssl ? [...bssl.libs, '-Wl,-dead_strip'] : []),
+      ...(bssl ? [...(quic ? quic.libs : []), ...bssl.libs, '-Wl,-dead_strip'] : []),
     ];
   } else if (platform === 'linux') {
     cmd = tc.cxx;
@@ -479,7 +482,7 @@ function compile({ includeDir, abi, arch, sanitize, libFile = null, fastApi = fa
       // dynamic linker would bind to node's copy. Unused code is dropped, and
       // so is the debug info upstream's build always emits (12 MB of it).
       ...(bssl
-        ? [...bssl.libs, '-Wl,--exclude-libs,ALL', '-Wl,--gc-sections', ...(sanitize ? [] : ['-Wl,--strip-debug']), '-pthread']
+        ? [...(quic ? quic.libs : []), ...bssl.libs, '-Wl,--exclude-libs,ALL', '-Wl,--gc-sections', ...(sanitize ? [] : ['-Wl,--strip-debug']), '-pthread']
         : []),
     ];
   } else if (platform === 'win32') {
@@ -518,6 +521,7 @@ function compile({ includeDir, abi, arch, sanitize, libFile = null, fastApi = fa
       '/DNOMINMAX',
       '/DWIN32_LEAN_AND_MEAN',
       ...(bssl ? [`/I${bssl.includeDir}`, `/DMORO_BORINGSSL_VERSION=${bssl.tag}`] : []),
+      ...(quic ? [...quic.includeDirs.map(d => `/I${d}`), '/DMORO_HTTP3=1', '/DNGTCP2_STATICLIB', `/DMORO_NGTCP2_VERSION=${quic.tag}`] : []),
       `/I${includeDir}`,
       '/LD',
       ...sources,
@@ -536,7 +540,7 @@ function compile({ includeDir, abi, arch, sanitize, libFile = null, fastApi = fa
       // Listed before node.lib: the linker takes each SSL_*/EVP_* reference
       // from the first library that defines it, and node.lib (the import
       // library for node.exe's OpenSSL) defines the same names.
-      ...(bssl ? [...bssl.libs, 'ws2_32.lib', 'advapi32.lib'] : []),
+      ...(bssl ? [...(quic ? quic.libs : []), ...bssl.libs, 'ws2_32.lib', 'advapi32.lib'] : []),
       libFile,
       'delayimp.lib',
       `/OUT:${output}`,
@@ -576,6 +580,18 @@ function boringSslBuild(args) {
   return ensureBoringSsl({ arch: args.arch, cxx, lto, ...(lto && args.pgo === 'generate' && args.pgoLibrary ? { pgo: 'generate', pgoDir: args.pgoDir } : {}) });
 }
 
+// ngtcp2 (HTTP/3's QUIC) for one build: compiled as the engine's own code is,
+// for link-time optimisation where the TLS library is, and with the sanitizers
+// in a sanitizer build. In a PGO cycle it goes with the TLS library:
+// instrumented in the same training run, and built from the same profile.
+function ngtcp2Build(args, bssl) {
+  const cxx = platform === 'win32' ? null : toolchain().cxx;
+  const lto = boringSslLto(args.sanitize);
+  if (lto && args.pgoLibraryProfile) return prelinkNgtcp2({ arch: args.arch, cxx, bssl, profile: args.pgoLibraryProfile });
+  const instrument = lto && args.pgo === 'generate' && args.pgoLibrary ? { pgo: 'generate', pgoDir: args.pgoDir } : {};
+  return ensureNgtcp2({ arch: args.arch, cxx, bssl, lto, sanitize: args.sanitize, ...instrument });
+}
+
 async function main() {
   const args = parseArgs(process.argv);
   mkdirSync(buildDir, { recursive: true });
@@ -609,6 +625,7 @@ async function main() {
       console.log('  fast API calls: disabled (--no-fast-api / MORO_FAST_API=0)');
     }
     for (const tls of args.tls === 'all' ? ['openssl', 'boringssl'] : [args.tls]) {
+      const bssl = tls === 'boringssl' ? boringSslBuild(args) : null;
       compile({
         includeDir,
         abi: target.abi,
@@ -620,7 +637,8 @@ async function main() {
         pgoDir: args.pgoDir,
         pgoProfile: args.pgoProfile,
         outDir: args.outDir,
-        bssl: tls === 'boringssl' ? boringSslBuild(args) : null,
+        bssl,
+        quic: bssl ? ngtcp2Build(args, bssl) : null,
       });
     }
   }
