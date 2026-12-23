@@ -34,7 +34,7 @@ const suites = [
   'test/http2.test.mjs',
 ];
 console.log(`test-tls: ${suites.length} suites on ${library}`);
-const r = spawnSync(process.execPath, ['--test', ...suites], {
+const r = spawnSync(process.execPath, [join(root, 'tools', 'test-suites.mjs'), ...suites], {
   cwd: root,
   stdio: 'inherit',
   env: { ...process.env, MORO_ENGINE_TLS: library, MORO_ENGINE_REQUIRE_TLS: library },

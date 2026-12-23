@@ -466,7 +466,7 @@ describe('per-connection memory', { skip }, () => {
       const chunks = [];
       sock.on('data', (d) => chunks.push(d));
       sock.resume();
-      await new Promise((resolve) => { sock.on('close', resolve); setTimeout(resolve, 20000); });
+      await new Promise((resolve) => { sock.on('close', resolve); setTimeout(resolve, 20000).unref(); });
       sock.destroy();
       const responses = parseResponses(Buffer.concat(chunks).toString('latin1'));
       assert.deepEqual(responses.map((r) => r.status), [...Array(N).fill(200), 200, 100, 200, 200, 400]);

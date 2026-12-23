@@ -1383,11 +1383,13 @@ describe('HTTP/3', { skip: available ? false : 'this binary has no HTTP/3' }, ()
         const reader = await connect();
         const [evicted, began] = [budget().evicted, Date.now()];
         for (const c of clients) c.begin({ path: '/900000' });
-        const fine = reader.request({ path: '/2000000' });
+        // (With one of the others this fits in the budget, so that one of them
+        // may stay even while this is still on its way.)
+        const fine = reader.request({ path: '/1000000' });
         await waitFor(() => budget().held > 2 * budget().limit, { timeout: 500 });
         await waitFor(() => budget().held <= budget().limit, { timeout: 1500 });
         assert.ok(budget().evicted > evicted, `${Date.now() - began} ms`);
-        assert.equal((await fine).body.length, 2000000, 'one that reads is not among them');
+        assert.equal((await fine).body.length, 1000000, 'one that reads is not among them');
         await delay(50);
         const gone = clients.filter(c => c.closedWith);
         assert.ok(gone.length >= 6 && gone.length < 10, `${gone.length} of 10`);

@@ -29,7 +29,7 @@ export MORO_ENGINE_BINARY="$(ls "$OUT"/moro_engine_darwin_*.node | head -1)"
 if [ $# -gt 0 ]; then
   SUITES="$*"
 else
-  SUITES="$(node -e "const s=require('./package.json').scripts['test:suites'];console.log(s.split('&&')[0].replace('node --test','').trim().split(/\s+/).filter(f=>!/tls-library/.test(f)).join(' '))")"
+  SUITES="$(node -e "const s=require('./package.json').scripts['test:suites'];console.log(s.split('&&')[0].split(/\s+/).filter(f=>/\.test\.mjs$/.test(f)&&!/tls-library/.test(f)).join(' '))")"
 fi
 failed=0
 for f in $SUITES; do

@@ -271,7 +271,10 @@ export class QuicStream extends EventEmitter {
   }
   _receive(offset, data, fin) {
     if (fin) this.finalSize = offset + data.length;
-    if (offset + data.length > this.recvOffset || (data.length === 0 && fin)) this.parts.set(offset, data);
+    // (Sent again it may be cut into smaller pieces. The longer one is kept: it
+    // was acknowledged, so what is missing from the shorter need not come.)
+    const more = data.length > (this.parts.get(offset)?.length ?? -1);
+    if (more && (offset + data.length > this.recvOffset || (data.length === 0 && fin))) this.parts.set(offset, data);
     for (;;) {
       let moved = false;
       for (const [at, part] of this.parts) {
@@ -327,10 +330,12 @@ export class QuicClient extends EventEmitter {
     this.inflight = 0;
     this.scid = crypto.randomBytes(this.o.cidLength);
     this.scids = [this.scid]; // every id of ours the server may use
+    this.retired = new Set(); // ...and which of them it is done with, by number
     this.originalDcid = crypto.randomBytes(8);
     this.dcid = this.originalDcid;
     this.dcids = []; // {seq, id, token}
     this.dcidSeq = 0;
+    this.given = new Set([0]); // every one the server has given us, by number
     this.tokens = []; // NEW_TOKEN
     this.token = this.o.token ?? Buffer.alloc(0);
     this.transcript = [];
@@ -769,10 +774,13 @@ export class QuicClient extends EventEmitter {
           this._crypto(level, offset, r.bytes(r.varint()));
           break;
         }
-        case 0x07:
-          this.tokens.push(Buffer.from(r.bytes(r.varint())));
+        case 0x07: {
+          const token = Buffer.from(r.bytes(r.varint()));
+          if (this.tokens.some(t => t.equals(token))) break;
+          this.tokens.push(token);
           this.emit('token');
           break;
+        }
         case 0x10:
           this.maxData = Math.max(this.maxData, r.varint());
           for (const st of this.streams.values()) this._pump(st);
@@ -802,13 +810,20 @@ export class QuicClient extends EventEmitter {
           r.varint();
           const id = Buffer.from(r.bytes(r.u8()));
           const token = Buffer.from(r.bytes(16));
-          if (!this.dcids.some(d => d.seq === seq)) this.dcids.push({ seq, id, token });
+          // (Again: it may be in use by now, or retired. It is not a new one.)
+          if (this.given.has(seq)) break;
+          this.given.add(seq);
+          this.dcids.push({ seq, id, token });
           this.resetTokens.push(token);
           break;
         }
         case 0x19: {
-          // The server is done with one of ours: it gets another.
-          r.varint();
+          // The server is done with one of ours: it gets another. Once: the
+          // frame comes again when our acknowledgement of it was late, and one
+          // id more than the server has room for ends the connection (5.1.1).
+          const seq = r.varint();
+          if (this.retired.has(seq)) break;
+          this.retired.add(seq);
           const id = crypto.randomBytes(this.o.cidLength);
           this.scids.push(id);
           space.queue.push(frame.newConnectionId(this.scids.length - 1, 0, id, crypto.randomBytes(16)));
@@ -961,7 +976,7 @@ export class QuicClient extends EventEmitter {
 
   _crypto(level, offset, data) {
     const space = this.spaces[level];
-    space.cryptoParts.set(offset, Buffer.from(data));
+    if (data.length > (space.cryptoParts.get(offset)?.length ?? -1)) space.cryptoParts.set(offset, Buffer.from(data));
     space.cryptoBuffer ??= Buffer.alloc(0);
     for (let moved = true; moved; ) {
       moved = false;

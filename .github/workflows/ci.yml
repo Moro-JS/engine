@@ -51,6 +51,11 @@ env:
   MORO_BORINGSSL_PIN: ${{ inputs.boringssl_pin }}
   MORO_NGTCP2_PIN: ${{ inputs.ngtcp2_pin }}
 
+# Every job that runs the suites has a time limit (timeout-minutes), well over
+# twice what the longest of them takes. A test file that is stuck is ended by itself
+# after a minute (test/ends.mjs) - unless it is the engine that spins, which
+# blocks that timer too, and GitHub's own limit is six hours.
+
 # Keep the gate snappy: drop superseded runs on the same ref. (github.workflow
 # is the caller's name when this file is called, so a roll's verification and
 # a push to main never cancel each other.)
@@ -82,6 +87,7 @@ jobs:
   # default), which ships on ubuntu-latest.
   integration:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     env:
       CXX: g++ # correctness lane; the shipping Linux lanes build with clang-18 (see linux-gnu)
       # ubuntu-latest (24.04, kernel 6.8) would auto-select io_uring: this lane
@@ -118,6 +124,7 @@ jobs:
   # paths (plain callbacks, re-entrant notification delivery) stay green too.
   integration-variants:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     env:
       CXX: g++
       MORO_ENGINE_TRANSPORT: uv
@@ -160,6 +167,7 @@ jobs:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
         node-version: [20, 22, 24, 26]
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
     env:
       CXX: g++
       MORO_ENGINE_TRANSPORT: uring
@@ -196,6 +204,7 @@ jobs:
   # the-benchmarker needs to exercise it.
   fallback-seccomp:
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # BoringSSL and ngtcp2 (inside the bundled-TLS binary) are built once per
@@ -212,14 +221,14 @@ jobs:
             sh -c "apt-get update -qq >/dev/null && apt-get install -y -qq g++ cmake git >/dev/null && CXX=g++ node tools/build.mjs"
       - name: io_uring blocked by seccomp -> epoll, with the reason
         run: |
-          docker run --rm --security-opt seccomp=test/ci/seccomp-block-io_uring.json -e MORO_BORINGSSL_PIN -e MORO_NGTCP2_PIN \
+          docker run --rm --security-opt seccomp=test/ci/seccomp-block-io_uring.json -e GITHUB_ACTIONS -e MORO_BORINGSSL_PIN -e MORO_NGTCP2_PIN \
             -v "$PWD:/repo" -w /repo -e MORO_ENGINE_TRANSPORT=uring -e MORO_ENGINE_REQUIRE_TRANSPORT=epoll node:24-bookworm \
-            sh -c "node -e \"const p=require('./packages/engine').probe(); console.log(p.transport, '-', p.transportReason); if (p.transport!=='epoll' || !/EPERM|ENOSYS/.test(p.transportReason)) process.exit(1)\" && npm run test:smoke && node --test test/conformance.test.mjs test/probe-transport.test.mjs"
+            sh -c "node -e \"const p=require('./packages/engine').probe(); console.log(p.transport, '-', p.transportReason); if (p.transport!=='epoll' || !/EPERM|ENOSYS/.test(p.transportReason)) process.exit(1)\" && npm run test:smoke && node tools/test-suites.mjs test/conformance.test.mjs test/probe-transport.test.mjs"
       # The pins go into the test containers too: the suites compare the binary's
       # BoringSSL and ngtcp2 with tools/*.json unless a roll overrides them.
       - name: seccomp lifted -> io_uring inside the container
         run: |
-          docker run --rm --security-opt seccomp=unconfined -e MORO_BORINGSSL_PIN -e MORO_NGTCP2_PIN \
+          docker run --rm --security-opt seccomp=unconfined -e GITHUB_ACTIONS -e MORO_BORINGSSL_PIN -e MORO_NGTCP2_PIN \
             -v "$PWD:/repo" -w /repo -e MORO_ENGINE_TRANSPORT=uring -e MORO_ENGINE_REQUIRE_TRANSPORT=uring node:24-bookworm \
             sh -c "uname -r && npm run test:smoke && npm run test:suites"
 
@@ -234,6 +243,7 @@ jobs:
           - runner: ubuntu-24.04-arm
             arch: arm64
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -243,7 +253,7 @@ jobs:
           path: build/
       - name: Smoke + suites on io_uring (Alpine)
         run: |
-          docker run --rm --security-opt seccomp=unconfined -e MORO_BORINGSSL_PIN -e MORO_NGTCP2_PIN -v "$PWD:/repo" -w /repo \
+          docker run --rm --security-opt seccomp=unconfined -e GITHUB_ACTIONS -e MORO_BORINGSSL_PIN -e MORO_NGTCP2_PIN -v "$PWD:/repo" -w /repo \
             -e MORO_ENGINE_TRANSPORT=uring -e MORO_ENGINE_REQUIRE_TRANSPORT=uring node:24-alpine \
             sh -c "uname -r && npm run test:smoke && npm run test:suites && npm run test:soak"
 
@@ -314,6 +324,7 @@ jobs:
   # WS suites run against it under a preloaded sanitizer runtime.
   asan-addon:
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -547,6 +558,7 @@ jobs:
   # there would let them. Same Homebrew-LLVM CXX setup as `darwin`.
   conformance-macos:
     runs-on: macos-15
+    timeout-minutes: 45
     env:
       MORO_ENGINE_REQUIRE_TRANSPORT: uv
     steps:
@@ -725,6 +737,7 @@ jobs:
   # MORO_PGO_REQUIRE makes it a failure if it cannot.
   pgo-linux:
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     env:
       IMAGE: quay.io/pypa/manylinux_2_28_x86_64:2026.11.14-1@sha256:d086f64cddcace250ef0f0073583c51b8298159303290a730c9f59bd91edfd2c
     steps:
@@ -742,7 +755,7 @@ jobs:
           node-version: 24
       - name: PGO cycle (strict), in the glibc 2.28 image
         run: |
-          docker run --rm --security-opt seccomp=unconfined -e MORO_BORINGSSL_PIN -e MORO_NGTCP2_PIN -e MORO_PGO_REQUIRE=uring \
+          docker run --rm --security-opt seccomp=unconfined -e GITHUB_ACTIONS -e MORO_BORINGSSL_PIN -e MORO_NGTCP2_PIN -e MORO_PGO_REQUIRE=uring \
             -v "$PWD:/repo" -w /repo -v "$(dirname "$(dirname "$(command -v node)")"):/opt/node:ro" \
             "$IMAGE" sh tools/linux-gnu-build.sh node tools/pgo.mjs --strict --abi 137,147
       - name: Smoke + every suite against the PGO-optimised binary
@@ -884,6 +897,7 @@ jobs:
   # and the suites against the PGO'd binaries, on the default transport (epoll).
   pgo-musl:
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # BoringSSL and ngtcp2 (inside the bundled-TLS binary) are built once per
@@ -896,7 +910,7 @@ jobs:
           key: libraries-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('tools/boringssl.json', 'tools/boringssl.mjs', 'tools/ngtcp2.json', 'tools/ngtcp2.mjs') }}
       - name: PGO cycle (strict), smoke and suites in Alpine (musl)
         run: |
-          docker run --rm --security-opt seccomp=unconfined -e MORO_BORINGSSL_PIN -e MORO_NGTCP2_PIN -e MORO_PGO_REQUIRE=uring -v "$PWD:/repo" -w /repo node:24-alpine \
+          docker run --rm --security-opt seccomp=unconfined -e GITHUB_ACTIONS -e MORO_BORINGSSL_PIN -e MORO_NGTCP2_PIN -e MORO_PGO_REQUIRE=uring -v "$PWD:/repo" -w /repo node:24-alpine \
             sh -c "apk add --no-cache build-base clang compiler-rt lld llvm cmake git linux-headers && node tools/pgo.mjs --strict && npm run test:smoke && npm run test:suites"
 
   # The MSVC PGO cycle release.yml runs for the published Windows binaries
@@ -906,6 +920,7 @@ jobs:
   # The suites then run against the PGO'd binaries.
   pgo-windows:
     runs-on: windows-latest
+    timeout-minutes: 45
     env:
       MORO_ENGINE_REQUIRE_TRANSPORT: uv
     steps:
@@ -944,6 +959,7 @@ jobs:
   conformance-windows:
     needs: [windows]
     runs-on: windows-latest
+    timeout-minutes: 45
     env:
       MORO_ENGINE_REQUIRE_TRANSPORT: uv
     steps:

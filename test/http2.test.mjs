@@ -1105,10 +1105,12 @@ describe('HTTP/2', () => {
             (res) => res.status,
             (err) => (/REFUSED_STREAM/.test(err.message) ? 'refused' : `error: ${err.message}`)
           );
+        let late;
         const outcome = await Promise.race([
           Promise.all([0, 1, 2, 3, 4, 5].map(upload)),
-          delay(30000).then(() => 'still waiting after 30 s'),
+          new Promise((resolve) => (late = setTimeout(resolve, 30000, 'still waiting after 30 s'))),
         ]);
+        clearTimeout(late); // (or this process waits for it when its tests are over)
         assert.notEqual(outcome, 'still waiting after 30 s');
         const stored = outcome.filter((o) => o === 200).length;
         const refused = outcome.filter((o) => o === 'refused').length;

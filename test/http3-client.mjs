@@ -253,7 +253,16 @@ export class H3Client extends QuicClient {
       if (how.reset === null && !how.closed) throw error;
       parsed = { partial: how.data };
     }
-    return { ...parsed, reset: how.reset, closed: how.closed ?? null, stream: st };
+    const res = { ...parsed, reset: how.reset, closed: how.closed ?? null, stream: st };
+    if (!('body' in res)) {
+      Object.defineProperty(res, 'body', {
+        get() {
+          const why = JSON.stringify({ reset: res.reset, closed: res.closed }, (k, v) => (typeof v === 'bigint' ? String(v) : v));
+          throw new Error(`the response did not end: ${why}, after ${res.partial.length} bytes`);
+        },
+      });
+    }
+    return res;
   }
 
   /** The server's control stream so far: [[type, payload], ...]. */
