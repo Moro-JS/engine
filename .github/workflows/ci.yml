@@ -37,6 +37,17 @@ on:
         description: 'Prefix for the names of the artifacts this run uploads'
         type: string
         default: ''
+      # In a release run five jobs here would only do again what release.yml
+      # does with the binaries it publishes - build them for every platform,
+      # load them under every Node.js, run every suite on macOS and Windows -
+      # with builds that are thrown away: darwin, conformance-macos, linux-gnu,
+      # windows and conformance-windows are left to it. (linux-musl is not:
+      # conformance-musl-uring needs its binaries. Nor are the pgo-* jobs: a
+      # release builds with a profile if it can, and these fail when it cannot.)
+      release:
+        description: 'Leave out what release.yml does itself'
+        type: boolean
+        default: false
 
 # Nothing here writes to the repository: every job builds and tests. Stated,
 # so that the token these jobs hold (and every action and every fetched
@@ -396,9 +407,10 @@ jobs:
 
   # Darwin: one arm64 host cross-targets both arches (build.mjs --arch flag).
   darwin:
+    if: ${{ !inputs.release }} # (left to release.yml in a release)
     # Node 25/26's V8 headers use braced-init template args (P2308) that need
     # clang 18+; the runner's Apple clang is older, so build with Homebrew LLVM.
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # BoringSSL and ngtcp2 (inside the bundled-TLS binary) are built once per
@@ -557,7 +569,8 @@ jobs:
   # ABI it runs, so the suites start minutes before the build of every ABI
   # there would let them. Same Homebrew-LLVM CXX setup as `darwin`.
   conformance-macos:
-    runs-on: macos-15
+    if: ${{ !inputs.release }} # (left to release.yml in a release)
+    runs-on: macos-26
     timeout-minutes: 45
     env:
       MORO_ENGINE_REQUIRE_TRANSPORT: uv
@@ -592,6 +605,7 @@ jobs:
   # a newer glibc. The job then loads the binaries it built on the runner,
   # under every supported Node.js (a plain Ubuntu, not the build image).
   linux-gnu:
+    if: ${{ !inputs.release }} # (left to release.yml in a release)
     strategy:
       matrix:
         include:
@@ -699,7 +713,7 @@ jobs:
       - name: Build in Alpine container (musl)
         run: |
           docker run --rm -e MORO_BORINGSSL_PIN -e MORO_NGTCP2_PIN -v "$PWD:/repo" -w /repo node:24-alpine \
-            sh -c "apk add --no-cache build-base clang lld llvm cmake git linux-headers && node tools/build.mjs --all"
+            sh -c "apk add --no-cache build-base clang lld llvm cmake samurai git linux-headers && node tools/build.mjs --all"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: built
         with:
@@ -818,6 +832,7 @@ jobs:
   # delay-load hook so the addon binds to any host exe name). BoringSSL is
   # built with the same cl.exe (cmake + ninja, NASM for the assembly).
   windows:
+    if: ${{ !inputs.release }} # (left to release.yml in a release)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -911,7 +926,7 @@ jobs:
       - name: PGO cycle (strict), smoke and suites in Alpine (musl)
         run: |
           docker run --rm --security-opt seccomp=unconfined -e GITHUB_ACTIONS -e MORO_BORINGSSL_PIN -e MORO_NGTCP2_PIN -e MORO_PGO_REQUIRE=uring -v "$PWD:/repo" -w /repo node:24-alpine \
-            sh -c "apk add --no-cache build-base clang compiler-rt lld llvm cmake git linux-headers && node tools/pgo.mjs --strict && npm run test:smoke && npm run test:suites"
+            sh -c "apk add --no-cache build-base clang compiler-rt lld llvm cmake samurai git linux-headers && node tools/pgo.mjs --strict && npm run test:smoke && npm run test:suites"
 
   # The MSVC PGO cycle release.yml runs for the published Windows binaries
   # (instrument -> train -> pgomgr merge -> optimise, one cycle per binary),
@@ -957,6 +972,7 @@ jobs:
   # proves flaky on the Windows runner, quarantine that single suite with a
   # comment rather than dropping the set.
   conformance-windows:
+    if: ${{ !inputs.release }} # (left to release.yml in a release)
     needs: [windows]
     runs-on: windows-latest
     timeout-minutes: 45

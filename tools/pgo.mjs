@@ -1,20 +1,26 @@
 #!/usr/bin/env node
 // Profile-guided build cycle, never a build failure:
 //
-//   1. plain release build of every requested binary (the safety net - always
-//      produced first)
-//   2. for each requested ABI that has a Node.js to train under:
-//        instrumented build into build/pgo-instr/
+//   1. instrumented builds into build/pgo-instr/, of every requested ABI that
+//      has a Node.js to train under
+//   2. for each of them, one after another and with the machine to itself:
 //        training workload (tools/pgo-train.mjs) against that binary via
 //        MORO_ENGINE_BINARY, each training group into its own directory
 //        merge: the groups scaled to their shares -> one profile for that ABI
-//   3. optimised build (--pgo=use) of every requested ABI from its own
-//      profile, replacing the plain binaries only after test/smoke.mjs passes
-//      against the new one
+//   3. optimised builds (--pgo=use) of every requested ABI, each from its own
+//      profile; a binary goes into build/ once test/smoke.mjs passes on it
+//   4. the safety net: a plain release build of every requested binary that
+//      did not get that far
 //
-// A failure in 2-3 leaves the plain binaries from step 1 in place for the
-// binaries it concerns and exits 0 with a warning, unless --strict (the
-// dedicated CI lanes), which exits 1.
+// A failure in 1-3 ends in a plain binary for the ones it concerns, a warning
+// and exit code 0, unless --strict (the dedicated CI lanes), which exits 1.
+// (Up to 1.4.0 the plain build of everything came first, always. It was a
+// third of all the compiling, and thrown away whenever things went well.) The
+// one pair of plain binaries made ahead is the one the test suites load while
+// the profile is taken from them.
+//
+// The builds of 1, 3 and 4 are several compiles at once (tools/build.mjs).
+// The training is not: its profile says where the time went.
 //
 // One profile per ABI and architecture. A profile is matched to the code by a
 // hash of each function's control flow, taken after the small functions it
@@ -342,8 +348,6 @@ async function main(argv) {
   const noSuites = argv.includes('--no-suites');
   const fetch = !argv.includes('--no-fetch') && process.env.MORO_PGO_FETCH !== '0';
   const seconds = flag(argv, 'seconds', '4');
-  const own = ['--strict', '--no-suites', '--no-fetch', '--seconds'];
-  const passThrough = argv.filter((a) => !own.some((o) => a === o || a.startsWith(`${o}=`)));
   const arch = flag(argv, 'arch', hostArch);
   const tlsOnly = flag(argv, 'tls', process.env.MORO_BUILD_TLS || 'all');
   // --tls=openssl (a build without the bundled library) trains on that binary.
@@ -356,6 +360,31 @@ async function main(argv) {
       ? String(abiArg).split(',').map((a) => parseInt(a, 10))
       : [hostAbi];
   const build = join(root, 'tools', 'build.mjs');
+  // What is not for this script or said again below goes to the plain builds
+  // as it is (--no-fast-api).
+  const own = ['--strict', '--no-suites', '--no-fetch', '--all'];
+  const ownWithValue = ['--seconds', '--abi', '--arch', '--tls'];
+  const passThrough = argv.filter((a, i) => !own.includes(a) && !ownWithValue.some((o) => a === o || a.startsWith(`${o}=`)) && !ownWithValue.includes(argv[i - 1]));
+
+  // Every binary that was asked for, and the ones this run has put into
+  // build/ (one that lay there before says nothing about this source).
+  const wanted = abis.flatMap((abi) => variants.map((tls) => ({ abi, tls, name: binaryName(abi, tls, arch) })));
+  const made = new Set();
+  // Plain builds. The one step whose failure is the script's: there is
+  // nothing left to fall back on.
+  const plain = (list) => {
+    const abisOf = (tls) => list.filter((w) => w.tls === tls).map((w) => w.abi).join(',');
+    const together = variants.length > 1 && variants.every((tls) => abisOf(tls) === abisOf(variants[0]));
+    try {
+      for (const tls of together ? ['all'] : variants) {
+        const of = abisOf(together ? variants[0] : tls);
+        if (of) run(process.execPath, [build, '--abi', of, '--arch', arch, `--tls=${tls}`, ...passThrough]);
+      }
+    } catch (err) {
+      throw Object.assign(err, { fatal: true });
+    }
+    for (const w of list) made.add(w.name);
+  };
 
   let problems = 0;
   const problem = (msg) => {
@@ -363,16 +392,12 @@ async function main(argv) {
     console.warn(`pgo: ${msg}`);
   };
 
-  // 1. plain build (the safety net). The one step whose failure is the
-  //    script's: there is no build to keep.
-  console.log('pgo: plain build');
-  run(process.execPath, [build, ...passThrough]);
-
   if (platform === 'win32' && !process.env.MORO_PGO_WINDOWS) {
     // MSVC PGO needs pgort140.dll reachable by the training node process and
     // pgomgr on PATH, which a Visual Studio developer prompt gives: opt in
     // with MORO_PGO_WINDOWS=1 (the release and CI lanes set it).
-    console.log('pgo: MSVC PGO not enabled (MORO_PGO_WINDOWS unset) - plain build kept');
+    console.log('pgo: MSVC PGO not enabled (MORO_PGO_WINDOWS unset) - plain build');
+    plain(wanted);
     return;
   }
 
@@ -407,11 +432,31 @@ async function main(argv) {
     rmSync(optDir, { recursive: true, force: true });
     mkdirSync(profDir, { recursive: true });
 
-    const instrument = (abi, forArch, tls, extra = []) => {
-      run(process.execPath, [build, '--abi', String(abi), '--arch', forArch, '--pgo=generate', `--pgo-dir=${join(profDir, 'unclaimed')}`, `--out-dir=${instrDir}`, `--tls=${tls}`, ...extra]);
+    // The suites load both binaries of the ABI they run under from build/,
+    // besides the instrumented one they are given.
+    const pairForSuites = (abi) => {
+      const list = wanted.filter((w) => w.abi === abi && !made.has(w.name));
+      if (list.length === 0) return;
+      console.log(`pgo: plain build of ABI ${abi} (${arch}), for the suites`);
+      plain(list);
+    };
+
+    const instrumented = (abi, forArch, tls) => {
       const file = join(instrDir, binaryName(abi, tls, forArch));
       if (!existsSync(file)) throw new Error(`instrumented binary missing: ${file}`);
       return file;
+    };
+    const instrument = (abi, forArch, tls, extra = []) => {
+      run(process.execPath, [build, '--abi', String(abi), '--arch', forArch, '--pgo=generate', `--pgo-dir=${join(profDir, 'unclaimed')}`, `--out-dir=${instrDir}`, `--tls=${tls}`, ...extra]);
+    };
+    // A build of several binaries: what one of them died of has been printed,
+    // and it is missed where it is used.
+    const attempt = (fn) => {
+      try {
+        fn();
+      } catch (err) {
+        console.warn(`pgo: ${err.message}`);
+      }
     };
     const train = (node, binary, dir, suites) => {
       run(node, [join(root, 'tools', 'pgo-train.mjs'), `--seconds=${seconds}`, ...(suites ? [] : ['--no-suites'])], {
@@ -419,8 +464,9 @@ async function main(argv) {
       });
     };
     let libraryProfile = null;
-    const optimise = (abi, profile, tls) => {
-      run(process.execPath, [build, '--abi', String(abi), '--arch', arch, '--pgo=use', `--pgo-profile=${profile}`, `--out-dir=${optDir}`, `--tls=${tls}`, ...(libraryProfile ? [`--pgo-library-profile=${libraryProfile}`] : [])]);
+    // `profiles`: ABI -> the profile to build it from.
+    const optimise = (profiles, tls) => {
+      run(process.execPath, [build, '--abi', [...profiles.keys()].join(','), '--arch', arch, '--pgo=use', ...[...profiles].map(([abi, file]) => `--pgo-profile=${abi}:${file}`), `--out-dir=${optDir}`, `--tls=${tls}`, ...(libraryProfile ? [`--pgo-library-profile=${libraryProfile}`] : [])]);
     };
     // The libraries' profile builds belong to this cycle and go with it, so a
     // cached build/boringssl or build/ngtcp2 holds the plain library only.
@@ -429,27 +475,29 @@ async function main(argv) {
         for (const f of existsSync(dir) ? readdirSync(dir) : []) if (/-pgo-(generate|use)$/.test(f)) rmSync(join(dir, f), { recursive: true, force: true });
       }
     };
-    // Smoke under a node that can load it, then let it replace the plain binary.
+    // Smoke under a node that can load it, then into build/ with it.
     const accept = (abi, tls) => {
       const name = binaryName(abi, tls, arch);
       const built = join(optDir, name);
       if (!existsSync(built)) throw new Error(`optimised binary missing: ${built}`);
       const node = nodes.get(abi);
       if (node) run(node, [join(root, 'test', 'smoke.mjs')], { env: { ...process.env, MORO_ENGINE_BINARY: built } });
-      // Copied beside its place and renamed into it, never written over the
-      // plain binary: the suites load that one, and macOS kills any later
+      // Copied beside its place and renamed into it, never written over what
+      // is there: the suites have loaded that, and macOS kills any later
       // process that maps a signed file whose bytes changed under its inode.
       const incoming = join(buildDir, `${name}.pgo`);
       copyFileSync(built, incoming);
       renameSync(incoming, join(buildDir, name));
+      made.add(name);
       done++;
     };
 
     if (platform === 'win32') {
+      if (!noSuites && nodes.has(hostAbi)) pairForSuites(hostAbi);
       for (const abi of abis) {
         const node = nodes.get(abi);
         if (!node) {
-          console.log(`pgo: ABI ${abi}: no Node.js of that ABI to train under - plain build kept`);
+          console.log(`pgo: ABI ${abi}: no Node.js of that ABI to train under`);
           continue;
         }
         for (const tls of variants) {
@@ -459,7 +507,8 @@ async function main(argv) {
             const dir = join(profDir, name.replace(/\.node$/, ''));
             mkdirSync(dir, { recursive: true });
             const pgd = join(dir, 'moro.pgd');
-            const binary = instrument(abi, arch, tls, [`--pgo-profile=${pgd}`]);
+            instrument(abi, arch, tls, [`--pgo-profile=${pgd}`]);
+            const binary = instrumented(abi, arch, tls);
             if (!existsSync(pgd)) throw new Error('the instrumented link produced no .pgd');
             console.log(`pgo: ${name}: training under ${node}`);
             train(node, binary, dir, abi === hostAbi && !noSuites);
@@ -481,23 +530,31 @@ async function main(argv) {
               merged = stray.length;
             }
             console.log(`pgo: ${name}: optimised build (${merged} .pgc merged)`);
-            optimise(abi, pgd, tls);
+            optimise(new Map([[abi, pgd]]), tls);
             accept(abi, tls);
           } catch (err) {
-            problem(`${name}: ${err.message} - plain build kept`);
+            problem(`${name}: ${err.message}`);
           }
         }
       }
     } else {
-      // 2. one profile per ABI
+      // One profile per ABI.
       const profiles = new Map();
       let suitesProfile = null;
+      if (order.length) {
+        console.log(`pgo: instrumented builds, ABI ${order.join(', ')} (${arch})`);
+        attempt(() => instrument(order.join(','), arch, trainTls));
+      }
       const trainAbi = (abi, forArch, node) => {
-        console.log(`pgo: ABI ${abi} (${forArch}): instrumented build, training under ${node}`);
+        console.log(`pgo: ABI ${abi} (${forArch}): training under ${node}`);
         const dir = join(profDir, `${forArch}-${abi}`);
         mkdirSync(dir, { recursive: true });
-        const binary = instrument(abi, forArch, trainTls);
-        const withSuites = !noSuites && !suitesProfile;
+        const binary = instrumented(abi, forArch, trainTls);
+        // Once, under the first ABI that gets through them. (A profile borrowed
+        // from the other architecture goes without: what is in build/ is not
+        // for it.)
+        const withSuites = !noSuites && !suitesProfile && forArch === arch;
+        if (withSuites) pairForSuites(abi);
         train(node, binary, dir, withSuites);
         const out = join(profDir, `moro-${forArch}-${abi}.profdata`);
         const merged = mergeGroups(profdata, dir, out, suitesProfile ? { suites: suitesProfile } : {});
@@ -517,6 +574,7 @@ async function main(argv) {
         // Rosetta 2): train the host's and build from that. The profile is
         // IR-level, so what is not architecture-specific still applies.
         try {
+          instrument(hostAbi, hostArch, trainTls);
           borrowed = trainAbi(hostAbi, hostArch, process.execPath);
         } catch (err) {
           problem(`${hostArch} profile: ${err.message}`);
@@ -534,7 +592,9 @@ async function main(argv) {
           console.log(`pgo: bundled libraries (${arch}): instrumented build, TLS, HTTP/2 and HTTP/3 training under ${node}`);
           const dir = join(profDir, `${arch}-boringssl`);
           mkdirSync(dir, { recursive: true });
-          const binary = instrument(abi, arch, 'boringssl', ['--pgo-library']);
+          rmSync(join(instrDir, binaryName(abi, 'boringssl', arch)), { force: true }); // (the engine's own, done with)
+          instrument(abi, arch, 'boringssl', ['--pgo-library']);
+          const binary = instrumented(abi, arch, 'boringssl');
           run(node, [join(root, 'tools', 'pgo-train.mjs'), `--seconds=${seconds}`, `--only=${LIBRARY_GROUPS.join()}`], {
             env: { ...process.env, MORO_ENGINE_BINARY: binary, MORO_PGO_PROFILE_DIR: dir },
           });
@@ -549,24 +609,30 @@ async function main(argv) {
         }
       }
 
-      // 3. optimised builds
+      const from = new Map();
       for (const abi of abis) {
         let profile = profiles.get(abi);
         if (!profile) {
           const nearest = [...profiles.keys()].sort((a, b) => (b === hostAbi) - (a === hostAbi) || Math.abs(a - abi) - Math.abs(b - abi))[0];
           profile = nearest ? profiles.get(nearest) : borrowed;
           if (!profile) {
-            problem(`ABI ${abi}: no profile - plain build kept`);
+            problem(`ABI ${abi}: no profile`);
             continue;
           }
           console.log(`pgo: ABI ${abi} (${arch}): not trained here - built from the ${nearest ? `ABI ${nearest}` : hostArch} profile`);
         }
+        from.set(abi, profile);
+      }
+      if (from.size) {
+        console.log(`pgo: optimised builds, ABI ${[...from.keys()].join(', ')} (${arch})`);
+        attempt(() => optimise(from, tlsOnly));
+      }
+      for (const { abi, tls, name } of wanted) {
+        if (!from.has(abi)) continue;
         try {
-          console.log(`pgo: ABI ${abi} (${arch}): optimised build`);
-          optimise(abi, profile, tlsOnly);
-          for (const tls of variants) accept(abi, tls);
+          accept(abi, tls);
         } catch (err) {
-          problem(`ABI ${abi}: ${err.message} - plain build kept`);
+          problem(`${name}: ${err.message}`);
         }
       }
     }
@@ -578,7 +644,13 @@ async function main(argv) {
     console.log(`pgo: done - ${done} PGO-optimised binar${done === 1 ? 'y' : 'ies'} in build/` + (kept.length ? ` (${kept.map((f) => `${f}: ${statSync(join(profDir, f)).size} bytes`).join(', ')})` : ''));
     if (done === 0) problem('no binary was optimised');
   } catch (err) {
-    problem(`${err.message} - keeping the plain build`);
+    if (err.fatal) throw err;
+    problem(err.message);
+  }
+  const missing = wanted.filter((w) => !made.has(w.name));
+  if (missing.length && !(problems && strict)) {
+    console.log(`pgo: plain build of what has no optimised one: ${missing.map((w) => w.name).join(', ')}`);
+    plain(missing);
   }
   if (problems && strict) {
     console.error(`pgo: ${problems} problem${problems === 1 ? '' : 's'}, see above (--strict)`);

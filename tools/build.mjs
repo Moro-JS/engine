@@ -15,6 +15,11 @@
 //   node tools/build.mjs --tls=openssl   # only the binary that links Node's OpenSSL
 //   node tools/build.mjs --tls=boringssl # only the binary that carries BoringSSL
 //
+// Several binaries are compiled at once, as many as there are processors and
+// memory for (not on Windows, whose compiler writes its objects into one
+// place and links with several threads by itself). MORO_BUILD_JOBS=N says how
+// many. One that fails does not stop the others, and fails the run at the end.
+//
 // Two binaries per ABI (--tls=all, the default). `..._<abi>.node` links the
 // OpenSSL the host node exports, as every binary did up to 1.1.19.
 // `..._<abi>_boringssl.node` carries BoringSSL (tools/boringssl.mjs: pinned,
@@ -25,11 +30,12 @@
 // TRAINING_NODES, tools/pgo.mjs, so that the new ABI is trained on its own).
 
 import { pathToFileURL } from 'node:url';
-import { execFileSync } from 'child_process';
+import { execFileSync, spawn } from 'child_process';
 import { mkdirSync, existsSync, createWriteStream, rmSync, readFileSync, renameSync } from 'fs';
 import { createHash } from 'crypto';
 import { get } from 'https';
-import { join, dirname } from 'path';
+import { basename, join, dirname } from 'path';
+import { pipeline } from 'stream/promises';
 import { fileURLToPath } from 'url';
 import os from 'os';
 import { ensureBoringSsl, prelinkBoringSsl, llvmTool } from './boringssl.mjs';
@@ -100,11 +106,14 @@ function parseArgs(argv) {
     fastApi: process.env.MORO_FAST_API !== '0',
     // Profile-guided optimisation (tools/pgo.mjs drives the whole cycle):
     //   --pgo=generate            instrumented build, raw profiles under --pgo-dir
-    //   --pgo=use --pgo-profile=F optimised build from a merged profile
+    //   --pgo=use --pgo-profile=F optimised build from a merged profile;
+    //                             --pgo-profile=137:F, once per ABI, when each
+    //                             has its own
     // MORO_PGO / MORO_PGO_DIR / MORO_PGO_PROFILE are honoured as the env form.
     pgo: process.env.MORO_PGO || '',
     pgoDir: process.env.MORO_PGO_DIR || join(buildDir, 'pgo'),
     pgoProfile: process.env.MORO_PGO_PROFILE || '',
+    pgoProfiles: new Map(), // ABI -> file
     // The bundled TLS library in the cycle (tools/pgo.mjs; see
     // boringSslBuild below):
     //   --pgo=generate --pgo-library   the library is instrumented as well
@@ -130,7 +139,12 @@ function parseArgs(argv) {
     else if (key === '--no-fast-api') args.fastApi = false;
     else if (key === '--pgo') args.pgo = val ?? argv[++i];
     else if (key === '--pgo-dir') args.pgoDir = val ?? argv[++i];
-    else if (key === '--pgo-profile') args.pgoProfile = val ?? argv[++i];
+    else if (key === '--pgo-profile') {
+      const file = val ?? argv[++i];
+      const own = /^(\d+):(.+)$/.exec(file);
+      if (own) args.pgoProfiles.set(parseInt(own[1], 10), own[2]);
+      else args.pgoProfile = file;
+    }
     else if (key === '--pgo-library') args.pgoLibrary = true;
     else if (key === '--pgo-library-profile') args.pgoLibraryProfile = val ?? argv[++i];
     else if (key === '--out-dir') args.outDir = val ?? argv[++i];
@@ -143,7 +157,7 @@ function parseArgs(argv) {
   if (!['openssl', 'boringssl', 'all'].includes(args.tls)) {
     throw new Error(`--tls must be "openssl", "boringssl" or "all", got "${args.tls}"`);
   }
-  if (args.pgo === 'use' && !args.pgoProfile) {
+  if (args.pgo === 'use' && !args.pgoProfile && args.pgoProfiles.size === 0) {
     throw new Error('--pgo=use requires --pgo-profile=<file.profdata|.pgd>');
   }
   if (args.arch !== hostArch && platform !== 'darwin') {
@@ -154,20 +168,45 @@ function parseArgs(argv) {
   return args;
 }
 
-export function download(url, dest) {
+// A download that is turned away or breaks off is tried again: everything
+// fetched here is pinned, so it is only a matter of when it arrives. GitHub's
+// file host answers 429 for a while when many requests come from one address,
+// and a hosted runner shares its address with others: one such answer, to a
+// header of 40 KB, ended the build of a release.
+const DOWNLOAD_WAITS = [5, 15, 30, 60, 120]; // seconds, or longer if the server says so
+
+export async function download(url, dest) {
+  for (let i = 0; ; i++) {
+    try {
+      return await downloadOnce(url, dest);
+    } catch (err) {
+      if (err.final || i === DOWNLOAD_WAITS.length) throw err;
+      const wait = Math.min(300, Math.max(DOWNLOAD_WAITS[i], err.retryAfter || 0));
+      console.log(`  ${err.message}: trying again in ${wait} s`);
+      await new Promise(resolve => setTimeout(resolve, wait * 1000));
+    }
+  }
+}
+
+function downloadOnce(url, dest, redirects = 5) {
   return new Promise((resolve, reject) => {
-    get(url, res => {
-      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-        return download(res.headers.location, dest).then(resolve, reject);
+    const req = get(url, res => {
+      const status = res.statusCode;
+      if (status >= 300 && status < 400 && res.headers.location && redirects > 0) {
+        res.resume();
+        return downloadOnce(new URL(res.headers.location, url).href, dest, redirects - 1).then(resolve, reject);
       }
-      if (res.statusCode !== 200) {
-        return reject(new Error(`GET ${url} -> ${res.statusCode}`));
+      if (status !== 200) {
+        res.resume();
+        const err = new Error(`GET ${url} -> ${status}`);
+        err.final = status < 500 && ![408, 425, 429].includes(status);
+        err.retryAfter = Number(res.headers['retry-after']);
+        return reject(err);
       }
-      const out = createWriteStream(dest);
-      res.pipe(out);
-      out.on('finish', () => out.close(resolve));
-      out.on('error', reject);
-    }).on('error', reject);
+      pipeline(res, createWriteStream(dest)).then(resolve, err => reject(new Error(`GET ${url}: ${err.message}`)));
+    });
+    req.setTimeout(60_000, () => req.destroy(new Error('no answer for a minute')));
+    req.on('error', err => reject(new Error(`GET ${url}: ${err.message}`)));
   });
 }
 
@@ -322,7 +361,8 @@ function which(bin) {
 
 // `bssl` is what ensureBoringSsl() returned for the BoringSSL binary, null for
 // the one that links the host node's OpenSSL; `quic` is what ensureNgtcp2()
-// returned for the same binary (HTTP/3 is in that one only).
+// returned for the same binary (HTTP/3 is in that one only). Returns the
+// command, for compileAll().
 function compile({ includeDir, abi, arch, sanitize, libFile = null, fastApi = false, pgo = '', pgoDir = '', pgoProfile = '', outDir = buildDir, bssl = null, quic = null }) {
   mkdirSync(outDir, { recursive: true });
   const output = join(outDir, `moro_engine_${platform}_${arch}${libcTag()}_${abi}${bssl ? '_boringssl' : ''}.node`);
@@ -549,9 +589,59 @@ function compile({ includeDir, abi, arch, sanitize, libFile = null, fastApi = fa
     throw new Error(`unsupported platform: ${platform}`);
   }
 
-  console.log(`  ${cmd} -> ${output}`);
-  execFileSync(cmd, args, { stdio: 'inherit' });
-  return output;
+  return { cmd, args, output };
+}
+
+// The most memory one compile takes, with a margin (the link of the binary
+// with the bundled libraries in it, optimised as one).
+const COMPILE_MEMORY = 1.5 * 2 ** 30;
+
+function compileJobs(count) {
+  const asked = parseInt(process.env.MORO_BUILD_JOBS ?? '', 10);
+  if (asked > 0) return Math.min(asked, count);
+  if (platform === 'win32') return 1;
+  const memory = Math.min(os.totalmem(), process.constrainedMemory?.() || Infinity);
+  return Math.max(1, Math.min(count, os.availableParallelism?.() ?? os.cpus().length, Math.floor(memory / COMPILE_MEMORY)));
+}
+
+// Runs the compiles, `jobs` at a time. Every one is run, whatever became of
+// the others - tools/pgo.mjs goes on with those that came out - and the error
+// at the end names the ones that failed.
+async function compileAll(list, jobs) {
+  const failed = [];
+  if (jobs === 1) {
+    for (const { cmd, args, output } of list) {
+      console.log(`  ${cmd} -> ${output}`);
+      try {
+        execFileSync(cmd, args, { stdio: 'inherit' });
+      } catch (err) {
+        failed.push(`${basename(output)} (${err.status != null ? `exit ${err.status}` : err.code ?? err.signal})`);
+      }
+    }
+  } else {
+    console.log(`  ${list.length} compiles, ${jobs} at a time`);
+    const waiting = [...list];
+    const worker = async () => {
+      for (let next; (next = waiting.shift()); ) {
+        const { cmd, args, output } = next;
+        const began = Date.now();
+        // What the compiler has to say is printed in one piece, under the
+        // binary it is about.
+        const said = [];
+        const how = await new Promise(resolve => {
+          const child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+          for (const stream of [child.stdout, child.stderr]) stream.on('data', d => said.push(d));
+          child.on('error', err => resolve(err.code ?? err.message));
+          child.on('close', (code, signal) => resolve(code === 0 ? null : signal ?? `exit ${code}`));
+        });
+        if (how) failed.push(`${basename(output)} (${how})`);
+        const text = Buffer.concat(said).toString().trimEnd();
+        console.log(`  ${cmd} -> ${output} (${((Date.now() - began) / 1000).toFixed(0)} s${how ? `, FAILED: ${how}` : ''})${text ? `\n${text}` : ''}`);
+      }
+    };
+    await Promise.all(Array.from({ length: jobs }, worker));
+  }
+  if (failed.length) throw new Error(`${failed.length} of ${list.length} compiles failed: ${failed.join(', ')}`);
 }
 
 // Whether the bundled TLS library can be compiled for link-time optimisation
@@ -608,6 +698,11 @@ async function main() {
     process.exit(1);
   }
 
+  const profileOf = target => args.pgoProfiles.get(target.abi) ?? args.pgoProfile;
+  const without = args.pgo === 'use' ? targets.filter(t => !profileOf(t)) : [];
+  if (without.length) throw new Error(`--pgo=use: no --pgo-profile for ABI ${without.map(t => t.abi).join(', ')}`);
+
+  const compiles = [];
   for (const target of targets) {
     console.log(
       `Building ABI ${target.abi} (Node ${target.node}) for ${platform}/${args.arch}` +
@@ -626,7 +721,7 @@ async function main() {
     }
     for (const tls of args.tls === 'all' ? ['openssl', 'boringssl'] : [args.tls]) {
       const bssl = tls === 'boringssl' ? boringSslBuild(args) : null;
-      compile({
+      compiles.push(compile({
         includeDir,
         abi: target.abi,
         arch: args.arch,
@@ -635,13 +730,14 @@ async function main() {
         fastApi,
         pgo: args.pgo,
         pgoDir: args.pgoDir,
-        pgoProfile: args.pgoProfile,
+        pgoProfile: profileOf(target),
         outDir: args.outDir,
         bssl,
         quic: bssl ? ngtcp2Build(args, bssl) : null,
-      });
+      }));
     }
   }
+  await compileAll(compiles, compileJobs(compiles.length));
   console.log('done');
 }
 

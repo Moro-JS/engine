@@ -220,11 +220,11 @@ if (noPush) {
   console.log(`  1. open  https://github.com/Moro-JS/engine/releases/new?tag=v${next}`);
   if (nextVersion.prerelease) {
     console.log(`  2. paste changelog/${noteName} as the body and tick "Set as a pre-release" (or: gh release create v${next} --prerelease --title v${next} --notes-file changelog/${noteName})`);
-    console.log(`  3. click "Publish release" - that click starts the build + npm publish under the dist-tag "${distTag}"`);
+    console.log(`  3. when ci is green on this commit (or the release runs all of it again), click "Publish release" - that click starts the build + npm publish under the dist-tag "${distTag}"`);
     console.log(`     (install it with: npm install @morojs/engine@${distTag}; "latest" stays where it is)`);
   } else {
     console.log(`  2. paste changelog/v${next}.md as the body (or: gh release create v${next} --title v${next} --notes-file changelog/v${next}.md)`);
-    console.log(`  3. click "Publish release" - that click starts the build + npm publish`);
+    console.log(`  3. when ci is green on this commit (or the release runs all of it again), click "Publish release" - that click starts the build + npm publish`);
   }
   console.log(`watch it: https://github.com/Moro-JS/engine/actions`);
 }

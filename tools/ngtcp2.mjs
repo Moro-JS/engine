@@ -34,7 +34,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSyn
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import os from 'node:os';
-import { cCompilerFor, daysBetween, describeCompiler, ensureBoringSsl, flag, has, libcTag, llvmTool, output, prelink } from './boringssl.mjs';
+import { cCompilerFor, daysBetween, describeCompiler, ensureBoringSsl, fetchRef, flag, has, libcTag, llvmTool, output, prelink } from './boringssl.mjs';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const pinPath = join(root, 'tools', 'ngtcp2.json');
@@ -123,7 +123,7 @@ export function fetchSource(pin = readPin()) {
   console.log(`  ngtcp2: fetching ${pin.tag} (${pin.commit.slice(0, 12)}) from ${pin.repository}`);
   const quiet = { cwd: dir, stdio: ['ignore', 'ignore', 'inherit'] };
   execFileSync('git', ['init', '-q'], quiet);
-  execFileSync('git', ['fetch', '-q', '--depth', '1', pin.repository, `refs/tags/${pin.tag}`], quiet);
+  fetchRef(pin.repository, `refs/tags/${pin.tag}`, quiet);
   const got = git(['rev-parse', 'FETCH_HEAD^{commit}'], { cwd: dir });
   if (got !== pin.commit) {
     rmSync(dir, { recursive: true, force: true });

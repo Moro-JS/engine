@@ -6,20 +6,18 @@ name: release
 # button). Binaries ship ONLY from this CI run with npm provenance — never from
 # a developer machine (CONTRIBUTING.md).
 #
-# Flow: the whole of ci.yml on the tagged commit (job `gate`: units,
-# sanitizers, fuzz smoke, every transport, h1spec) and, beside it, rebuild
-# every platform (same matrix as ci.yml) -> load-smoke every shipped binary +
-# run conformance per OS, against the binaries that will be published. Nothing
-# is published unless both are green -> assemble the
+# Flow: ci.yml has passed on the tagged commit (job `tested`), or it is run on
+# it here (job `gate`: units, sanitizers, fuzz smoke, every transport, h1spec);
+# beside that, build every platform (same matrix as ci.yml) -> load-smoke every
+# shipped binary + run conformance per OS, against the binaries that will be
+# published. Nothing is published unless both are green -> assemble the
 # per-platform packages + sync all versions (tools/prepare-release.mjs) ->
 # publish each platform package, then the meta package LAST so its
 # optionalDependencies already resolve. Publishes are idempotent
 # (already-on-registry versions are skipped), so re-running is safe.
 #
-# Alternative worth considering: instead of rebuilding, promote the exact
-# artifacts CI already built for this commit (workflow_run) or gate publish on
-# the tagged commit's `ci-success`. Rebuilding + re-smoking here is simpler and
-# self-contained, at the cost of a second build.
+# The binaries are built here, with their profiles, and nowhere else: those
+# ci.yml builds are plain ones, for its tests.
 #
 # The second way in is workflow_dispatch ON A TAG, for a tag whose GitHub
 # Release fired no `release` event. Same jobs, same gates.
@@ -66,26 +64,74 @@ jobs:
           echo "releasing $GITHUB_REF_NAME"
 
   # ── The per-commit gate, on the commit being released ───────────────────────
-  # A tag can be pushed, and its Release published, before ci.yml has finished
-  # on that commit - or after it failed. So the gate runs here as well, and
-  # `publish` waits for it: a release cannot go out on a commit that the
-  # sanitizer, fuzz, unit or io_uring lanes would have stopped. Its builds are
-  # test builds under their own artifact names; what is published are the
-  # binaries built below.
-  gate:
+  # A release cannot go out on a commit that the sanitizer, fuzz, unit or
+  # io_uring lanes would have stopped. As a rule ci.yml has passed on it when it
+  # is tagged, on the push to main that brought it, and then forty jobs are not
+  # run a second time on the same commit with the same pins: `tested` finds that
+  # run. Only a finished, successful run counts, and only one of a push to main,
+  # which takes write access to this repository (a pull request's does not
+  # count). In every other case - the tag was pushed before ci.yml was done, it
+  # failed, a runner was not to be had, its run was deleted, GitHub does not
+  # answer - the gate runs here, and `publish` waits for it.
+  tested:
     needs: [ref-check]
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read # to ask for the runs of ci.yml
+    outputs:
+      passed: ${{ steps.look.outputs.passed }}
+    steps:
+      - name: Has ci.yml passed on this commit?
+        id: look
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&event=push&branch=main&status=success&per_page=1" --jq '.workflow_runs[0].html_url // ""') || run=
+          if [ -n "$run" ]; then
+            echo "ci.yml passed on $GITHUB_SHA: $run"
+            echo "passed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "no successful run of ci.yml for a push of $GITHUB_SHA to main: the gate runs here"
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # The gate's own builds are test builds under their own artifact names; what
+  # is published are the binaries built below, and what those jobs build and
+  # test the gate leaves to them (`release`).
+  gate:
+    needs: [ref-check, tested]
+    if: needs.tested.outputs.passed != 'true'
     uses: ./.github/workflows/ci.yml
     with:
       artifact_prefix: gate-
+      release: true
 
   # ── Build every published binary flavor + its checksum manifest ─────────────
   # Two binaries per ABI: BoringSSL and ngtcp2 inside (tools/boringssl.mjs,
   # tools/ngtcp2.mjs, both pinned), and linked to node's OpenSSL.
+
+  # macOS runners are the scarcest GitHub has: a job that waits too long for
+  # one is cancelled, and the release with it. So there is one job for each
+  # architecture and none behind them: it builds, and on the same runner loads
+  # what it built under every Node line and, on arm64, runs every suite. (Both
+  # architectures in one job would take twice as long as any other platform.)
+  # macos-26 is what macos-latest stands for at the end of 2026. By its number,
+  # so that a release does not move to another macOS by itself.
   darwin:
     needs: [ref-check]
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x64]
     # Node 25/26's V8 headers use braced-init template args (P2308) that need
     # clang 18+; the runner's Apple clang is older, so build with Homebrew LLVM.
-    runs-on: macos-15
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      # darwin-x64 ships cross-built from these arm64 runners, and is trained
+      # and loaded under Rosetta 2, which they carry (Intel runners are
+      # retiring).
+      AS_ARCH: ${{ matrix.arch == 'x64' && 'arch -x86_64' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Use Homebrew LLVM (clang 18+ for Node 25/26 V8 headers)
@@ -96,25 +142,84 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 24
-      # PGO cycle (lenient: a profile problem keeps the plain build). Each ABI
-      # is trained under a Node.js of that ABI (tools/pgo.mjs fetches the
-      # pinned ones); the x64 binaries are cross-built and trained under
-      # Rosetta 2, which the arm64 runners carry.
-      - run: node tools/pgo.mjs --all --arch arm64
-      - run: node tools/pgo.mjs --all --arch x64
+      # PGO cycle (lenient: a binary whose profile fails is built without one).
+      # Each ABI is trained under a Node.js of that ABI (tools/pgo.mjs fetches
+      # the pinned ones).
+      - run: node tools/pgo.mjs --all --arch ${{ matrix.arch }}
       # SHA-256 manifest of the exact bytes we ship; the publish job concatenates
       # every flavor's manifest, re-verifies it against the collected binaries,
       # and attaches SHA256SUMS to the GitHub Release.
       - name: Checksum manifest
-        run: shasum -a 256 build/*.node > SHA256SUMS.darwin
+        run: shasum -a 256 build/*.node > SHA256SUMS.darwin-${{ matrix.arch }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: built
         with:
-          name: binaries-darwin
+          name: binaries-darwin-${{ matrix.arch }}
           path: build/*.node
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: checksums-darwin
-          path: SHA256SUMS.darwin
+          name: checksums-darwin-${{ matrix.arch }}
+          path: SHA256SUMS.darwin-${{ matrix.arch }}
+      # Load-smoke under every supported Node line, as ci.yml does.
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
+        with:
+          node-version: 20
+          architecture: ${{ matrix.arch }}
+      - name: Smoke darwin-${{ matrix.arch }}, Node 20
+        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
+        run: $AS_ARCH node test/smoke.mjs
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
+        with:
+          node-version: 22
+          architecture: ${{ matrix.arch }}
+      - name: Smoke darwin-${{ matrix.arch }}, Node 22
+        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
+        run: $AS_ARCH node test/smoke.mjs
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
+        with:
+          node-version: 23
+          architecture: ${{ matrix.arch }}
+      - name: Smoke darwin-${{ matrix.arch }}, Node 23
+        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
+        run: $AS_ARCH node test/smoke.mjs
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
+        with:
+          node-version: 24
+          architecture: ${{ matrix.arch }}
+      - name: Smoke darwin-${{ matrix.arch }}, Node 24
+        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
+        run: $AS_ARCH node test/smoke.mjs
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
+        with:
+          node-version: 25
+          architecture: ${{ matrix.arch }}
+      - name: Smoke darwin-${{ matrix.arch }}, Node 25
+        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
+        run: $AS_ARCH node test/smoke.mjs
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
+        with:
+          node-version: 26
+          architecture: ${{ matrix.arch }}
+      - name: Smoke darwin-${{ matrix.arch }}, Node 26
+        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
+        run: $AS_ARCH node test/smoke.mjs
+      # Full conformance for the running ABI, on the binaries being published:
+      # conformance-linux and conformance-windows below are the same for theirs.
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        if: ${{ matrix.arch == 'arm64' && (success() || failure() && steps.built.outcome == 'success') }}
+        with:
+          node-version: 24
+      - name: Every suite on the binaries being published (arm64, Node 24)
+        if: ${{ matrix.arch == 'arm64' && (success() || failure() && steps.built.outcome == 'success') }}
+        env:
+          MORO_ENGINE_REQUIRE_TRANSPORT: uv
+        run: npm run test:suites
 
   # Built inside a glibc 2.28 image (manylinux_2_28, AlmaLinux 8), so the
   # binaries load on glibc 2.28 and later, the floor of Node.js's own Linux
@@ -228,7 +333,7 @@ jobs:
       - name: Build in Alpine container (musl)
         run: |
           docker run --rm --security-opt seccomp=unconfined -v "$PWD:/repo" -w /repo node:24-alpine \
-            sh -c "apk add --no-cache build-base clang compiler-rt lld llvm cmake git linux-headers && node tools/pgo.mjs --all"
+            sh -c "apk add --no-cache build-base clang compiler-rt lld llvm cmake samurai git linux-headers && node tools/pgo.mjs --all"
       - name: Checksum manifest
         run: shasum -a 256 build/*.node > SHA256SUMS.linux-${{ matrix.arch }}-musl
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -291,7 +396,7 @@ jobs:
         with:
           node-version: 24
       # MSVC PGO (opt-in through MORO_PGO_WINDOWS; lenient here: a binary whose
-      # cycle fails keeps its plain build). ci.yml's pgo-windows job runs the
+      # cycle fails is built without a profile). ci.yml's pgo-windows job runs the
       # same cycle strictly on every commit, so a toolchain that cannot do it
       # is seen there and not first in a release.
       - run: node tools/pgo.mjs --all
@@ -357,116 +462,12 @@ jobs:
 
   # ── Publish gate: smoke every shipped binary + conformance per OS ───────────
   # Held to the same bar as every commit in ci.yml before the binaries reach
-  # the registry; publish `needs:` all of it. Linux and Windows load-smoke
-  # every Node line inside their build jobs (above), as ci.yml does.
+  # the registry; publish waits for all of it. Every platform load-smokes every
+  # Node line inside its build job (above), as ci.yml does, and macOS runs its
+  # suites there too. On Linux and Windows, where a runner is quick to be had,
+  # the suites are a job behind the build: one that fails can be run again
+  # without building everything again.
   #
-  # macOS runners are the scarce ones, so the macOS binaries are smoked in one
-  # job: both architectures (darwin-x64 ships cross-compiled and is loaded under
-  # Rosetta 2, which the arm64 runners carry; Intel runners are scarce/retiring)
-  # under every Node line. It is a job of its own, not steps in `darwin`, so it
-  # runs beside conformance-macos instead of holding it up: the x64 Node
-  # downloads alone take about four minutes.
-  smoke-darwin:
-    needs: [darwin]
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        id: built
-        with:
-          name: binaries-darwin
-          path: build/
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        with:
-          node-version: 20
-      - name: Smoke darwin-arm64, Node 20
-        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        run: node test/smoke.mjs
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        with:
-          node-version: 20
-          architecture: x64
-      - name: Smoke darwin-x64 (Rosetta 2), Node 20
-        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        run: arch -x86_64 node test/smoke.mjs
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        with:
-          node-version: 22
-      - name: Smoke darwin-arm64, Node 22
-        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        run: node test/smoke.mjs
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        with:
-          node-version: 22
-          architecture: x64
-      - name: Smoke darwin-x64 (Rosetta 2), Node 22
-        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        run: arch -x86_64 node test/smoke.mjs
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        with:
-          node-version: 23
-      - name: Smoke darwin-arm64, Node 23
-        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        run: node test/smoke.mjs
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        with:
-          node-version: 23
-          architecture: x64
-      - name: Smoke darwin-x64 (Rosetta 2), Node 23
-        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        run: arch -x86_64 node test/smoke.mjs
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        with:
-          node-version: 24
-      - name: Smoke darwin-arm64, Node 24
-        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        run: node test/smoke.mjs
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        with:
-          node-version: 24
-          architecture: x64
-      - name: Smoke darwin-x64 (Rosetta 2), Node 24
-        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        run: arch -x86_64 node test/smoke.mjs
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        with:
-          node-version: 25
-      - name: Smoke darwin-arm64, Node 25
-        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        run: node test/smoke.mjs
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        with:
-          node-version: 25
-          architecture: x64
-      - name: Smoke darwin-x64 (Rosetta 2), Node 25
-        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        run: arch -x86_64 node test/smoke.mjs
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        with:
-          node-version: 26
-      - name: Smoke darwin-arm64, Node 26
-        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        run: node test/smoke.mjs
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        with:
-          node-version: 26
-          architecture: x64
-      - name: Smoke darwin-x64 (Rosetta 2), Node 26
-        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        run: arch -x86_64 node test/smoke.mjs
-
   # Full conformance per OS for the running ABI (behavioral gate; the smoke
   # steps load-test the shipped binaries, this proves protocol behavior).
   conformance-linux:
@@ -493,26 +494,12 @@ jobs:
           path: build/
       - run: npm run test:smoke && npm run test:suites
 
-  conformance-macos:
-    needs: [darwin]
-    runs-on: macos-15
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        with:
-          node-version: 24
-      # The exact binaries being published (PGO'd), not a fresh local build.
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: binaries-darwin
-          path: build/
-      - run: npm run test:smoke && npm run test:suites
-
   conformance-windows:
     needs: [windows]
     runs-on: windows-latest
     timeout-minutes: 45
+    env:
+      MORO_ENGINE_REQUIRE_TRANSPORT: uv
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
@@ -525,17 +512,31 @@ jobs:
       - run: npm run test:suites
 
   # ── Publish ─────────────────────────────────────────────────────────────────
+  # Waits for everything above, and says so itself: GitHub skips a job that
+  # needs a skipped one unless it has a condition, and with a condition what it
+  # needs is no longer required to have succeeded. The gate, and nothing else,
+  # may have been skipped, and only because ci.yml had passed on this commit.
   publish:
     needs:
+      - ref-check
+      - tested
       - gate
       - darwin
       - linux-gnu
       - linux-musl
       - windows
-      - smoke-darwin
       - conformance-linux
-      - conformance-macos
       - conformance-windows
+    if: >-
+      ${{ !cancelled()
+      && needs.ref-check.result == 'success'
+      && (needs.gate.result == 'success' || needs.gate.result == 'skipped' && needs.tested.result == 'success' && needs.tested.outputs.passed == 'true')
+      && needs.darwin.result == 'success'
+      && needs.linux-gnu.result == 'success'
+      && needs.linux-musl.result == 'success'
+      && needs.windows.result == 'success'
+      && needs.conformance-linux.result == 'success'
+      && needs.conformance-windows.result == 'success' }}
     runs-on: ubuntu-latest
     # Puts the job behind this environment's protection rules (set in the
     # repository settings), and lets each package's trusted publisher on

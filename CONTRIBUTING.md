@@ -81,6 +81,11 @@ pushes. Drafting the GitHub Release for that tag with the note as its body
 and clicking Publish starts the CI build and the npm publish; nothing
 publishes from a developer machine.
 
+Click Publish when `ci` is green on the release commit. The release then goes
+straight to building, training and testing the binaries it publishes. Without a
+successful `ci` run of a push of that very commit to `main` it runs the gate as
+well, forty jobs that compete with it for runners, and waits for them.
+
 ### Release candidates
 
 A version with a prerelease identifier is a release candidate:

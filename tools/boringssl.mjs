@@ -130,6 +130,24 @@ export function checkPin({ maxAgeDays = DEFAULT_MAX_AGE_DAYS, now = new Date() }
 
 // ---- fetch -----------------------------------------------------------------
 
+/**
+ * `git fetch` of one ref, tried again when it fails: a server turns requests
+ * away for a while when it has many, and a build is not to die of it. What
+ * arrives is held to the pin by the caller, whichever try brought it.
+ */
+export function fetchRef(repository, ref, opts) {
+  for (const wait of [5, 20, 60, 0]) {
+    try {
+      execFileSync('git', ['fetch', '-q', '--depth', '1', repository, ref], opts);
+      return;
+    } catch (err) {
+      if (!wait) throw err;
+      console.log(`  git fetch ${repository} ${ref} failed: trying again in ${wait} s`);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, wait * 1000);
+    }
+  }
+}
+
 /** The pinned tree, fetched once per commit. The commit is verified, not trusted. */
 export function fetchSource(pin = readPin()) {
   const dir = join(cacheDir, 'src', pin.commit);
@@ -140,7 +158,7 @@ export function fetchSource(pin = readPin()) {
   console.log(`  boringssl: fetching ${pin.tag} (${pin.commit.slice(0, 12)}) from ${pin.repository}`);
   const quiet = { cwd: dir, stdio: ['ignore', 'ignore', 'inherit'] };
   execFileSync('git', ['init', '-q'], quiet);
-  execFileSync('git', ['fetch', '-q', '--depth', '1', pin.repository, `refs/tags/${pin.tag}`], quiet);
+  fetchRef(pin.repository, `refs/tags/${pin.tag}`, quiet);
   const got = git(['rev-parse', 'FETCH_HEAD^{commit}'], { cwd: dir });
   if (got !== pin.commit) {
     rmSync(dir, { recursive: true, force: true });
