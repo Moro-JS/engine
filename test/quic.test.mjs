@@ -62,6 +62,24 @@ describe('QUIC', { skip: available ? false : 'this binary has no HTTP/3' }, () =
       server.close();
     }
   }
+  // What comes back for a datagram from a socket of its own. It is sent again
+  // for as long as nothing does: one can get lost, on one machine too.
+  function answerTo(socket, packet, port) {
+    return new Promise((resolve, reject) => {
+      const began = Date.now();
+      const ask = () => {
+        if (Date.now() - began < 10000) return socket.send(packet, port, '127.0.0.1');
+        clearInterval(timer);
+        reject(new Error(`nothing came back in ten seconds: ${JSON.stringify(engine.probe().quic)}`));
+      };
+      const timer = setInterval(ask, 100);
+      socket.once('message', m => {
+        clearInterval(timer);
+        resolve(m);
+      });
+      ask();
+    });
+  }
   const open = () => engine.probe().connections.open;
   const held = () => engine.probe().bufferBudget.held;
   // A server in a process of its own, for what ends one: `handler` is the
@@ -683,9 +701,7 @@ describe('QUIC', { skip: available ? false : 'this binary has no HTTP/3' }, () =
         try {
           for (const id of [c.dcid, ...c.dcids.map(d => d.id)]) {
             const p = Buffer.concat([Buffer.from([0x41]), id, crypto.randomBytes(60)]);
-            const answer = new Promise(resolve => s.once('message', resolve));
-            s.send(p, other.port, '127.0.0.1');
-            const token = (await answer).subarray(-16).toString('hex');
+            const token = (await answerTo(s, p, other.port)).subarray(-16).toString('hex');
             assert.ok(!tokens.includes(token), 'another secret, another token');
           }
         } finally {
@@ -723,23 +739,24 @@ describe('QUIC', { skip: available ? false : 'this binary has no HTTP/3' }, () =
     it('a stateless reset is smaller than what it answers, and small packets get none', T, () =>
       withServer({}, async ({ server }) => {
         const s = dgram.createSocket('udp4');
-        const got = [];
-        s.on('message', m => got.push(m.length));
-        const ask = async n => {
-          got.length = 0;
-          const p = crypto.randomBytes(n);
-          p[0] = 0x40 | (p[0] & 0x3f);
-          s.send(p, server.port, '127.0.0.1');
-          await delay(40);
-          return [...got];
-        };
-        for (const n of [22, 30, 40, 100, 1200]) {
-          const [size, ...more] = await ask(n);
-          assert.equal(more.length, 0);
-          if (n === 22) assert.equal(size, undefined);
-          else assert.ok(size < n && size >= 21, `${size} for ${n}`);
+        try {
+          const packet = n => {
+            const p = crypto.randomBytes(n);
+            p[0] = 0x40 | (p[0] & 0x3f);
+            return p;
+          };
+          let answers = 0;
+          s.on('message', () => answers++);
+          for (let i = 0; i < 5; i++) s.send(packet(22), server.port, '127.0.0.1');
+          await delay(100);
+          assert.equal(answers, 0);
+          for (const n of [30, 40, 100, 1200]) {
+            const { length } = await answerTo(s, packet(n), server.port);
+            assert.ok(length < n && length >= 21, `${length} for ${n}`);
+          }
+        } finally {
+          s.close();
         }
-        s.close();
       })
     );
   });
@@ -763,6 +780,23 @@ describe('QUIC', { skip: available ? false : 'this binary has no HTTP/3' }, () =
       assert.ok(took > 1600 && took < 5000, `${took} ms: once for the request, and once for the end of it`);
       await waitFor(() => held() <= before);
     })
+  );
+
+  // (Its bytes were taken out of the count twice, and a thread whose count is
+  // below zero is over its budget for as long as it lives.)
+  it('a client that is let go while it is still owed a download is counted out once', T, () =>
+    withServer({ requestTimeoutMs: 400 }, async ({ connect }) => {
+      const before = held();
+      const c = await connect({ autoWindow: false, streamWindow: 3000 });
+      const paused = c.begin({ path: '/big' });
+      await waitFor(() => paused.recvOffset >= 3000 && held() - before > 100000);
+      const never = c.openBidi();
+      c.send(frame.stream(never.id, 1, Buffer.from([0]))); // (the byte before it never comes, nor the end)
+      const how = await c.closed;
+      assert.deepEqual([how.app, how.code], [true, H3.EXCESSIVE_LOAD]);
+      await delay(50);
+      assert.equal(held(), before);
+    }, ctx => ctx.respond(200, null, Buffer.alloc(500000)))
   );
 
   it('small answers beside a download that the client has paused are no larger than they are', T, () =>

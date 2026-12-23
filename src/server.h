@@ -4335,6 +4335,13 @@ class Server {
       Connection* c = static_cast<Connection*>(q->front);
       h3::Session& session = *q->session;
       if (limits_.requestTimeoutMs && session.expire(now, limits_.requestTimeoutMs)) h3_->wrote(q);
+      // (Before anything below is done with it: a connection that is closed
+      // takes out what is counted for it, so it has to be in the sum. One that
+      // was left out had its bytes taken out twice, and a count below zero is
+      // a thread that is over its budget for good.)
+      c->held = heldBy(c);
+      c->counted = c->held != 0;
+      sum += c->held;
       if (session.error() != 0) {  // (its client does not end the streams it was told to)
         h3Gone_.push_back({c, session.error()});
         continue;
@@ -4348,9 +4355,6 @@ class Server {
       } else {
         q->doneTicks = 0;
       }
-      c->held = heldBy(c);
-      c->counted = c->held != 0;
-      sum += c->held;
       // Progress is the client acknowledging some of what it is owed.
       const bool owes = session.owed() != 0;
       const bool moved = session.taken() != q->seenTaken;
@@ -6441,7 +6445,22 @@ class Server {
     if (c->tls && !c->closing && !c->tls->closeNotifySent()) {
       std::string bye;
       c->tls->shutdown(bye);
-      if (!bye.empty()) tTryWrite(c, bye.data(), bye.size());
+      if (!bye.empty()) {
+        const int n = tTryWrite(c, bye.data(), bye.size());
+#if defined(_WIN32)
+        // libuv on Windows writes nothing directly while a write it was given
+        // has not been called back, and that takes a turn of the loop even
+        // when the system had the bytes at once: the alert behind a last
+        // reply was lost each time. Given to libuv as that reply was, it is
+        // with the system before the socket is closed.
+        if (n == UV_EAGAIN && c->pendingWrites > 0) {
+          queueWrite(c, std::move(bye), /*terminal=*/false);
+          if (tIsClosing(c)) return;  // (it was refused, and that has closed the connection)
+        }
+#else
+        (void)n;
+#endif
+      }
     }
     c->closing = true;
     if (c->held != 0) release(c);
@@ -7240,6 +7259,9 @@ class Server {
     uv_unref(reinterpret_cast<uv_handle_t*>(&me->wake));
     liveHandles_++;  // balanced in onHandWakeClosed
     me->open = true;
+#if defined(__linux__)
+    me->takesRead = kind_ == TransportKind::Uring;
+#endif
     hand_ = me;
     handKey_.assign(reinterpret_cast<const char*>(&bound), static_cast<size_t>(len));
     handGroup_ = handoff::join(handKey_, me);
@@ -7280,7 +7302,7 @@ class Server {
     handUv_ = false;
     handoff::leave(handKey_, handGroup_, hand_);
     handGroup_.reset();
-    std::vector<int> late;
+    std::vector<handoff::Parcel> late;
     {
       std::lock_guard<std::mutex> hold(hand_->lock);
       hand_->open = false;
@@ -7305,38 +7327,43 @@ class Server {
   static void onHandWake(uv_async_t* h) {
     Server* s = static_cast<Server*>(h->data);
     if (!s->hand_) return;
-    std::vector<int> fds;
+    std::vector<handoff::Parcel> parcels;
     {
       std::lock_guard<std::mutex> hold(s->hand_->lock);
-      fds.swap(s->hand_->inbox);
+      parcels.swap(s->hand_->inbox);
     }
-    s->handAdopt(fds);
+    s->handAdopt(parcels);
   }
-  void handAdopt(const std::vector<int>& fds) {
-    for (int fd : fds) {
+  void handAdopt(std::vector<handoff::Parcel>& parcels) {
+    for (handoff::Parcel& p : parcels) {
       if (closeRequested_) {
-        ::close(fd);
+        ::close(p.fd);
         continue;
       }
       handIn_++;
-      handTakeFd(fd);
+      handTake(p);
     }
   }
   // A descriptor becomes a connection of this server, as an accepted one
   // does.
-  void handTakeFd(int fd) {
+  void handTake(handoff::Parcel& p) {
 #if defined(__linux__)
-    if (kind_ == TransportKind::Epoll) {
-      epollAcceptFd(fd, 0);
+    if (kind_ == TransportKind::Uring) {
+      if (uring_->dead) ::close(p.fd);  // (between the ring's death and the move to epoll: nothing can read it)
+      else if (p.read.empty()) uringAcceptFd(p.fd, 0);
+      else uringTakeRead(p);
       return;
     }
-    if (kind_ == TransportKind::Uring) {
-      if (uring_->dead) ::close(fd);  // (between the ring's death and the move to epoll: nothing can read it)
-      else uringAcceptFd(fd, 0);
+    if (!p.read.empty()) {  // (posted before the ring died, which every connection of this thread went with)
+      ::close(p.fd);
+      return;
+    }
+    if (kind_ == TransportKind::Epoll) {
+      epollAcceptFd(p.fd, 0);
       return;
     }
 #endif
-    uvTakeFd(fd, 0);
+    uvTakeFd(p.fd, 0);
   }
 
   // The libuv transport: called for every read while this server is in a
@@ -7579,10 +7606,13 @@ class Server {
   // (state 0: what the receive completes from here on is set aside,
   // uringSetAside) - only it is not put on the loop's list, so nothing reads
   // its socket either - and the receive is cancelled. When the last
-  // completion that names it is in (uringHandDone, from uringFreeIfDone), it
-  // goes if nothing was set aside: the descriptor is all there is of it
-  // again. If something was - a request arrived in that moment - it stays
-  // and is served here as a paced connection is, what was set aside first.
+  // completion that names it is in (uringHandDone, from uringFreeIfDone), the
+  // descriptor and what was set aside are all there is of it, and both go.
+  // (A connection for which something had been set aside used to stay. On a
+  // busy thread that is nearly every one of them where the kernel posts its
+  // completions at our system calls and not when it is asked to, as on a ring
+  // in the coop-taskrun mode: the next request is there before the cancel is.
+  // Such a thread kept its work while the others had none.)
   void uringHandOff(Connection* c, const std::shared_ptr<handoff::Member>& to) {
     c->ring.state = 0;
     uringCancelRecv(c);
@@ -7599,8 +7629,9 @@ class Server {
     if (it == handGoing_.end()) return false;  // paced in the ordinary way
     std::shared_ptr<handoff::Member> to = std::move(it->second);
     handGoing_.erase(it);
-    if (c->ring.held == nullptr && !c->ring.heldEof && !c->ring.eofSeen && !c->closing && !closeRequested_ &&
-        c->rq == nullptr && c->resting && handoff::post(*to, c->ring.fd)) {
+    std::string* const read = static_cast<std::string*>(c->ring.held);
+    if ((read == nullptr || read->size() <= kRecvPassBytes) && !c->ring.heldEof && !c->ring.eofSeen && !c->closing &&
+        !closeRequested_ && c->rq == nullptr && c->resting && handoff::post(*to, c->ring.fd, read)) {
       handUnbook(c);
       handOut_++;
       c->ring.fd = -1;  // the taker's now: nothing here closes it
@@ -7608,8 +7639,8 @@ class Server {
       freeConnection(c);
       return true;
     }
-    // Something arrived while the receive was being called back, or the
-    // taker has stopped taking: served here, on the loop's list.
+    // Its peer has ended it, or sent more than a read's worth, or the taker
+    // has stopped taking: served here, on the loop's list.
     uring_->pace(c);
     return false;
   }
@@ -8268,7 +8299,8 @@ class Server {
     uringListenerDoneCheck();
   }
 
-  void uringAcceptFd(int fd, uint8_t brings) {
+  void uringAcceptFd(int fd, uint8_t brings) { uringArmRecv(uringConnection(fd, brings)); }
+  Connection* uringConnection(int fd, uint8_t brings) {
     Connection* c = new Connection();
     c->server = this;
     c->freshKiB = brings;
@@ -8279,7 +8311,17 @@ class Server {
     liveHandles_++;  // balanced by freeConnection
     uring_->addRef();
     attachConnection(c);
-    uringArmRecv(c);
+    return c;
+  }
+  // A connection that another thread had begun to read when it handed it over
+  // (uringHandDone). Paced from the start: what was read is served on the
+  // loop's next turn, then what the socket has, and then it is read as any
+  // other.
+  MORO_NOINLINE void uringTakeRead(handoff::Parcel& p) {
+    Connection* c = uringConnection(p.fd, 0);
+    c->ring.state = 0;
+    c->ring.held = new std::string(std::move(p.read));
+    uring_->pace(c);
   }
 
   void uringArmRecv(Connection* c) {
@@ -8694,6 +8736,10 @@ class Server {
     if (acceptPaused_) resumeAccept();  // (arms nothing: the ring is dead)
     kind_ = TransportKind::Epoll;
     epoll_ = ep;
+    if (hand_) {
+      std::lock_guard<std::mutex> hold(hand_->lock);
+      hand_->takesRead = false;
+    }
     if (ep->emfileFd < 0) ep->emfileFd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
     ep->servers.insert(this);
     if (handOpen_) ep->handOn = true;  // its intervals end with the epoll loop's turns from here on

@@ -46,10 +46,19 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace moro {
 namespace handoff {
+
+// A connection on its way to another server: its descriptor, and what its
+// giver had read from it by then and handed to nobody. (Only io_uring reads
+// before it is asked to: Server::uringHandDone.)
+struct Parcel {
+  int fd;
+  std::string read;
+};
 
 // One server of a group, as the others see it.
 struct Member {
@@ -64,10 +73,11 @@ struct Member {
   // Descriptors handed to the owner and not yet taken, and the handle that
   // wakes its loop for them. `open` is cleared by the owner, under the lock,
   // before it closes the handle: whoever holds the lock and finds it set may
-  // send.
+  // send. `takesRead`: the owner has a place for what was read already.
   std::mutex lock;
-  std::vector<int> inbox;
+  std::vector<Parcel> inbox;
   bool open = false;
+  bool takesRead = false;
   uv_async_t wake;
 };
 
@@ -130,12 +140,13 @@ inline void leave(const std::string& key, const std::shared_ptr<Group>& g, const
   }
 }
 
-// Hands `fd` to a member. False when its owner has stopped taking: the
-// descriptor is still the caller's.
-inline bool post(Member& to, int fd) {
+// Hands `fd` to a member, with `read` if something was read from it. False
+// when its owner has stopped taking, or has no place for that: both are still
+// the caller's.
+inline bool post(Member& to, int fd, std::string* read = nullptr) {
   std::lock_guard<std::mutex> hold(to.lock);
-  if (!to.open) return false;
-  to.inbox.push_back(fd);
+  if (!to.open || (read != nullptr && !to.takesRead)) return false;
+  to.inbox.push_back(Parcel{fd, read != nullptr ? std::move(*read) : std::string()});
   uv_async_send(&to.wake);
   return true;
 }

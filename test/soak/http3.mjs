@@ -46,8 +46,8 @@ function anyPath() {
   return { path: `/${pick(['now', 'now', 'now', 'later', 'pieces', 'never'])}/${++asked}/${size}`, size };
 }
 const answerTo = (path, size) => Buffer.alloc(size, path.padEnd(32, '.'));
-function check({ path, size }, status, body) {
-  if (status !== 200 || !body.equals(answerTo(path, size))) return wrong('answer', `${path}: ${status}, ${body.length} bytes: ${body.subarray(0, 40)}`);
+function check({ path, size }, status, body, over) {
+  if (status !== 200 || !body.equals(answerTo(path, size))) return wrong('answer', `${over}, ${path}: ${status}, ${body.length} bytes: ${body.subarray(0, 40)}`);
   counts.answered++;
 }
 
@@ -99,7 +99,7 @@ async function quicClient(port, clients) {
         ...(chance(0.3) ? { method: 'POST', body: Buffer.alloc(pick([10, 5000, 60000])), end: chance(0.8) } : {}),
       });
       c.response(st).then(
-        res => res.reset === null && !res.closed && res.status === 200 && check(ask, res.status, res.body),
+        res => res.reset === null && !res.closed && res.status === 200 && check(ask, res.status, res.body, 'HTTP/3'),
         error => wrong('response', error.stack)
       );
       if (chance(0.1)) {
@@ -132,8 +132,16 @@ async function http2Client(port, clients) {
     r.on('response', headers => (status = headers[':status']));
     r.on('data', d => parts.push(d));
     r.on('error', () => {});
-    // (When it is over: one cut off by the end of its connection has an 'end' as well.)
-    r.on('close', () => status === 200 && r.rstCode === 0 && !r.aborted && r.readableEnded && check(ask, status, Buffer.concat(parts)));
+    // (When it is over. One cut off by the end of its connection has an 'end'
+    // as well, and nothing here says that it was cut: what there is of it has
+    // to be right all the same.)
+    r.on('close', () => {
+      if (status !== 200 || r.rstCode !== 0 || r.aborted || !r.readableEnded) return;
+      const body = Buffer.concat(parts);
+      const cut = session.destroyed && body.length < ask.size;
+      if (!cut) check(ask, status, body, 'HTTP/2');
+      else if (!body.equals(answerTo(ask.path, body.length))) wrong('part of an answer', `HTTP/2, ${ask.path}: ${body.subarray(0, 40)}`);
+    });
     if (chance(0.1)) setTimeout(() => r.close(http2.constants.NGHTTP2_CANCEL), some(20));
     await delay(some(15));
   }
