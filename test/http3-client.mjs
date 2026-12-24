@@ -198,9 +198,7 @@ export function parseResponse(data) {
 
 export class H3Client extends QuicClient {
   static async connect(options) {
-    const c = new H3Client(options);
-    await c.start();
-    await c.ready;
+    const c = await new H3Client(options).open();
     if (options.control !== false) c.openControl(options.settings);
     return c;
   }

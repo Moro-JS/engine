@@ -520,6 +520,9 @@ jobs:
     timeout-minutes: 60
     env:
       MORO_ENGINE_REQUIRE_TRANSPORT: uv
+      # The QUIC suites on an instrumented build: what encrypts much takes up to
+      # nine times as long on these machines as on those with Apple silicon.
+      MORO_TEST_LIMIT_MS: 60000
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # BoringSSL and ngtcp2 (inside the bundled-TLS binary) are built once per

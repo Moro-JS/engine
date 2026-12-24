@@ -7,7 +7,7 @@
 // connections end - by either side, by a timeout, or with the process that
 // had them.
 
-import { describe, it } from 'node:test';
+import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -38,6 +38,8 @@ function seeded(seed) {
 }
 
 describe('QUIC', { skip: available ? false : 'this binary has no HTTP/3' }, () => {
+  afterEach(() => H3Client.destroyAll());
+
   const echo = ctx => ctx.respond(200, null, ctx.method === 'POST' ? Buffer.from(ctx.body() ?? []) : `${ctx.path} for ${ctx.remoteAddress()}`);
   const serve = (options = {}, handler = echo) => startFixtureServer(engine, handler, { ssl: sslFileOptions(), http3: true, ...options });
   async function withServer(options, fn, handler) {

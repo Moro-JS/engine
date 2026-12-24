@@ -6,7 +6,7 @@
 // the engine, and what becomes of one when the client, the handler or the
 // server lets go first.
 
-import { describe, it, before } from 'node:test';
+import { afterEach, describe, it } from 'node:test';
 import { once } from 'node:events';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
@@ -36,6 +36,8 @@ const engine = await loadEngine();
 const available = engine?.probe().capabilities.http3 === true;
 
 describe('HTTP/3', { skip: available ? false : 'this binary has no HTTP/3' }, () => {
+  afterEach(() => H3Client.destroyAll());
+
   // A server and a connected client; both are closed afterwards.
   async function withH3(handler, fn, { options = {}, client = {} } = {}) {
     const server = await startFixtureServer(engine, handler, { ssl: sslFileOptions(), http3: true, ...options });
@@ -1236,8 +1238,8 @@ describe('HTTP/3', { skip: available ? false : 'this binary has no HTTP/3' }, ()
           // is two. The connections that take it past that are closed.
           const uploads = await Promise.all(Array.from({ length: 8 }, () => connect()));
           for (const c of uploads) c.begin({ method: 'POST', headers: { 'content-length': '1000000' }, body: Buffer.alloc(900000), end: false });
-          await waitFor(() => budget().shed + budget().evicted > before.shed + before.evicted, { timeout: 5000 });
-          await waitFor(() => uploads.filter(c => c.closedWith).length >= 5, { timeout: 8000 });
+          await waitFor(() => budget().shed + budget().evicted > before.shed + before.evicted, { timeout: 12000 });
+          await waitFor(() => uploads.filter(c => c.closedWith).length >= 5, { timeout: 12000 });
           for (const c of uploads) if (c.closedWith) assert.deepEqual([c.closedWith.app, c.closedWith.code], [true, H3.EXCESSIVE_LOAD]);
           await waitFor(() => budget().held <= budget().limit * 1.5, { timeout: 5000 });
           // Everybody else is served.

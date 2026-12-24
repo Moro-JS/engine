@@ -216,6 +216,14 @@ const INITIAL = 0;
 const HANDSHAKE = 1;
 const APP = 2;
 
+// Bytes of a connection that may be on their way without an acknowledgment:
+// at first, and at the least once some were late (_tick).
+const MOST_UNDER_WAY = 256 * 1024;
+const LEAST_UNDER_WAY = 8 * 1200;
+// Half of what a test has (T in the suites): a client that nobody answers says
+// so, and the test does not end as one that ran out of time.
+const CONNECT_LIMIT = Number(process.env.MORO_TEST_LIMIT_MS ?? 30000) / 2;
+
 class Space {
   constructor() {
     this.keys = null;
@@ -328,6 +336,10 @@ export class QuicClient extends EventEmitter {
     this.receivedData = 0;
     this.windowEdge = this.o.window;
     this.inflight = 0;
+    this.room = MOST_UNDER_WAY;
+    this.rtt = 0; // what an acknowledgment takes, in ms
+    this.patience = 1;
+    this.slowedAt = 0;
     this.scid = crypto.randomBytes(this.o.cidLength);
     this.scids = [this.scid]; // every id of ours the server may use
     this.retired = new Set(); // ...and which of them it is done with, by number
@@ -361,30 +373,59 @@ export class QuicClient extends EventEmitter {
     this.spaces[INITIAL].keys = initialKeys(this.v, this.dcid);
   }
 
-  static async connect(options) {
-    const c = new QuicClient(options);
-    await c.start();
-    await c.ready;
-    return c;
+  /** Those that are not closed. A test that ran out of time leaves its own
+   *  behind: destroyAll() after each keeps them out of the next. */
+  static live = new Set();
+  static destroyAll() {
+    for (const c of QuicClient.live) c.destroy();
+  }
+
+  static connect(options) {
+    return new QuicClient(options).open();
+  }
+
+  /** Starts the connection, and waits for it as long as a test can. */
+  async open() {
+    await this.start();
+    const limit = setTimeout(() => {
+      this._end({ local: true, error: `no handshake in ${CONNECT_LIMIT} ms, port ${this.port} to ${this.o.port}: ${this.datagramsOut} datagrams sent, ${this.datagramsIn} received` });
+    }, CONNECT_LIMIT);
+    try {
+      await this.ready;
+    } finally {
+      clearTimeout(limit);
+    }
+    return this;
   }
 
   async start() {
+    QuicClient.live.add(this);
     this.socket = await this._socket();
     this._clientHello();
     this.timer = setInterval(() => this._tick(), 25);
     this.flush();
   }
 
-  _socket() {
-    return new Promise((resolve, reject) => {
-      const s = dgram.createSocket(this.o.host.includes(':') ? 'udp6' : 'udp4');
+  async _socket() {
+    const v6 = this.o.host.includes(':');
+    for (;;) {
+      const s = dgram.createSocket(v6 ? 'udp6' : 'udp4');
       s.on('error', () => {});
       s.on('message', m => this._datagram(m));
-      s.once('error', reject);
+      const done = act => new Promise((resolve, reject) => (s.once('error', reject), act(resolve)));
+      // On the loopback address itself, and never on the server's own port.
+      // Windows gives a socket on every address the port of one that is on
+      // 127.0.0.1 only (and the other way round), and what is sent to
+      // 127.0.0.1 is then the other's: a client that was given the number of
+      // its server, one in some thousands, never heard an answer.
+      if (/^(127\.|::1$)/.test(this.o.host)) await done(ok => s.bind(0, v6 ? '::1' : '127.0.0.1', ok));
       // Connected: a send is then made at once, not after a name lookup, and
       // the last packet of a connection leaves before its socket is closed.
-      s.connect(this.o.port, this.o.host, () => resolve(s));
-    });
+      await done(ok => s.connect(this.o.port, this.o.host, ok));
+      this.port = s.address().port;
+      if (this.port !== this.o.port) return s;
+      s.close();
+    }
   }
 
   /** The same connection from another port, as after a NAT forgot about it. */
@@ -480,7 +521,7 @@ export class QuicClient extends EventEmitter {
           space.ackDue = false;
         }
         const sent = [];
-        while (space.queue.length > 0 && (n === 0 || size + n + space.queue[0].length <= 1200 - 80) && (level !== APP || this.inflight < 256 * 1024)) {
+        while (space.queue.length > 0 && (n === 0 || size + n + space.queue[0].length <= 1200 - 80) && (level !== APP || this.inflight < this.room)) {
           const f = space.queue.shift();
           frames.push(f);
           sent.push(f);
@@ -554,17 +595,30 @@ export class QuicClient extends EventEmitter {
     return out;
   }
 
-  // What has not been acknowledged for a while is sent again.
+  // What has not been acknowledged for a while is sent again. How long that
+  // is depends on what an acknowledgment takes, and doubles while none comes;
+  // and less is under way at a time. A slow server has the first of it still
+  // to read, and the same once more is only more to read: with everything
+  // sent again every 200 ms, sixteen uploads to one took 570,000 datagrams
+  // where 8,000 do, and never ended.
   _tick() {
     if (this.closedWith) return;
     const now = Date.now();
+    const wait = Math.max(this.o.resendMs ?? 200, 3 * this.rtt) * this.patience;
+    let late = false;
     for (const [level, space] of this.spaces.entries()) {
       for (const [pn, p] of space.sent) {
-        if (now - p.at < (this.o.resendMs ?? 200)) continue;
+        if (now - p.at < wait) continue;
         space.sent.delete(pn);
         if (level === APP) this.inflight -= p.size;
         if (space.keys) space.queue.push(...p.frames);
+        late = true;
       }
+    }
+    if (late && now - this.slowedAt >= wait) {
+      this.slowedAt = now;
+      this.patience = Math.min(2 * this.patience, 16);
+      this.room = Math.max(this.room / 2, LEAST_UNDER_WAY);
     }
     this.flush();
   }
@@ -591,6 +645,7 @@ export class QuicClient extends EventEmitter {
   _end(how) {
     if (this.closedWith) return;
     this.closedWith = how;
+    QuicClient.live.delete(this);
     clearInterval(this.timer);
     for (const st of this.streams.values()) st._finish({ data: st.data, reset: st.resetCode, closed: how });
     try {
@@ -865,10 +920,16 @@ export class QuicClient extends EventEmitter {
   }
 
   _acked(space, level, low, high) {
+    const now = Date.now();
     for (const [pn, p] of space.sent) {
       if (pn >= low && pn <= high) {
         space.sent.delete(pn);
-        if (level === APP) this.inflight -= p.size;
+        this.rtt += (now - p.at - this.rtt) / 8;
+        this.patience = 1;
+        if (level === APP) {
+          this.inflight -= p.size;
+          this.room = Math.min(this.room + p.size, MOST_UNDER_WAY);
+        }
       }
     }
   }

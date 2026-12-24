@@ -129,6 +129,8 @@ jobs:
             runner: macos-26-intel
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
+    env:
+      MORO_TEST_LIMIT_MS: 60000 # (the Intel ones are slow at the QUIC suites: ci.yml, pgo-macos)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Use Homebrew LLVM
