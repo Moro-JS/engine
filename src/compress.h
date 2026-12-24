@@ -63,6 +63,7 @@
 // The passes are compiled a second time for newer processors, and which of
 // the two runs is found out once. (MORO_COMPRESS_PLAIN_ONLY is for tests.)
 #if defined(MORO_COMPRESS_X64) && !defined(MORO_COMPRESS_PLAIN_ONLY)
+#include <cpuid.h>
 #define MORO_COMPRESS_AVX2_TOO 1
 #endif
 #define MORO_COMPRESS_INLINE __attribute__((always_inline)) inline
@@ -429,7 +430,7 @@ class Packer {
   size_t pack(Format format, const uint8_t* in, size_t n, uint8_t* out) {
     if (!reserve(static_cast<uint32_t>(std::min<size_t>(n, kPiece)))) return 0;
 #if defined(MORO_COMPRESS_AVX2_TOO)
-    static const bool kNewer = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("bmi") && __builtin_cpu_supports("bmi2") && __builtin_cpu_supports("lzcnt");
+    static const bool kNewer = newer();
     if (kNewer) return packAvx2(format, in, n, out);
 #endif
     return packPlain(format, in, n, out);
@@ -439,6 +440,19 @@ class Packer {
   size_t held() const { return room_ == 0 ? 0 : bytesFor(room_); }
 
  private:
+#if defined(MORO_COMPRESS_AVX2_TOO)
+  // Whether this processor has what packAvx2() is compiled for. LZCNT is asked
+  // of the processor itself: clang has a name for it in __builtin_cpu_supports
+  // from version 19 on, and the Linux binaries are built with 18. It has to be
+  // asked: a processor without it runs the instruction as BSR, which counts
+  // from the other end.
+  static bool newer() {
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    const bool lzcnt = __get_cpuid(0x80000001, &a, &b, &c, &d) != 0 && (c & 1u << 5) != 0;
+    return lzcnt && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("bmi") && __builtin_cpu_supports("bmi2");
+  }
+#endif
+
   static constexpr uint32_t kSlack = 48;  // vectors read and write past the end of a list
   static constexpr uint32_t kMostTableBits = 13;
   static constexpr uint32_t kUsualRoom = 16 * 1024;

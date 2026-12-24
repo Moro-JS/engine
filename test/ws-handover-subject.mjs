@@ -160,6 +160,14 @@ export function serve(engine, options, on) {
       if (open) engine.close(id);
       open = false;
     },
+    /** Until onWsClose has been called for the socket of that number. */
+    async noticed(n) {
+      const end = Date.now() + 20000;
+      while (!log.some((e) => e[0] === 'close' && e[1] === n)) {
+        if (Date.now() > end) throw new Error(`the close of socket ${n}: not within 20 s`);
+        await new Promise((resolve) => setTimeout(resolve, 1));
+      }
+    },
   };
 }
 
@@ -383,7 +391,10 @@ export const scenarios = {
     a.send(text('m0'), text('m1'), frame(OP.PING, 'p'), text('m2'));
     await a.until(() => a.frames.length === 4, 'the replies to the first');
     await b.until(() => b.frames.length === 3, 'the replies to the second');
+    // One after the other: a server that closes ends its sockets in no
+    // particular order.
     b.socket.destroy();
+    await s.noticed(1);
     return { ...done(s, a), other: wire(b) };
   },
   // A binary message the engine had to buffer (it arrives over many reads)
