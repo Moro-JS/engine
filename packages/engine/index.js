@@ -570,8 +570,46 @@ function batchTrampoline(cb, report, batchDone) {
   };
 }
 
+// The WebSocket messages of one read. Where several short ones arrive in one
+// read the engine enters JavaScript once for all of them (_onWsMessages, with
+// the messages in an array: a string for a text, an ArrayBuffer for a binary
+// one), and the calls of onWsMessage are made here. For the application it is
+// one call for each message, as ever: in order, an exception reported and the
+// next message delivered, and nothing more of a socket once it is closed,
+// whoever closed it. The engine says so through onWsClose, before the call
+// that closed the socket returns; a handler may be in the middle of the
+// messages of one socket while those of another are delivered (it answers a
+// handshake that had frames behind it), so the loops in progress are a list.
+function messageTrampolines(read, report) {
+  const message = onGlobal(read.onWsMessage);
+  const closed = typeof read.onWsClose === 'function' ? onGlobal(read.onWsClose) : null;
+  let innermost = null;
+  return {
+    _onWsMessages: function dispatchMessages(wsId, messages) {
+      const loop = { wsId, over: false, outer: innermost };
+      innermost = loop;
+      for (let i = 0; i < messages.length && !loop.over; i++) {
+        const data = messages[i];
+        try {
+          message(wsId, data, typeof data !== 'string');
+        } catch (error) {
+          report(2, error);
+        }
+      }
+      innermost = loop.outer;
+    },
+    onWsClose: function dispatchClose(wsId, code) {
+      for (let loop = innermost; loop !== null; loop = loop.outer) {
+        if (loop.wsId === wsId) loop.over = true;
+      }
+      if (closed !== null) closed(wsId, code);
+    },
+  };
+}
+
 // The callbacks object serve() hands to `binding`: each property read once,
-// in the order the binding reads them, the four above wrapped.
+// in the order the binding reads them, the four above wrapped, and with
+// onWsMessage the two that go with it.
 function readCallbacks(callbacks) {
   return {
     onRequest: callbacks.onRequest,
@@ -591,6 +629,7 @@ function withTrampolines(binding, read) {
   if (typeof read.onRequestBatch === 'function') out.onRequestBatch = batchTrampoline(read.onRequestBatch, report, batchDone);
   if (typeof read.onAborted === 'function') out.onAborted = noticeTrampoline(read.onAborted, report);
   if (typeof read.onWritable === 'function') out.onWritable = noticeTrampoline(read.onWritable, report);
+  if (typeof read.onWsMessage === 'function') Object.assign(out, messageTrampolines(read, report));
   return out;
 }
 const canTrampoline = (binding) => typeof binding._reportCaught === 'function' && typeof binding._batchDone === 'function';
@@ -671,6 +710,9 @@ const NATIVE_API = new Set([
   'releaseTemplates',
   'respondPrepared',
   'respondPreparedEmpty',
+  'respondPreparedCompressed',
+  'respondCompressed',
+  'compress',
   'writeHeadPrepared',
   'endWith',
   'upgradeToWebSocket',

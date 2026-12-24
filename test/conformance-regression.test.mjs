@@ -47,6 +47,45 @@ async function withServer(handler, optionsOrFn, maybeFn) {
 const ok = (ctx) => ctx.respond(200, ['content-type', 'text/plain'], 'ok');
 
 describe('@morojs/engine regression conformance', { skip }, () => {
+  // ---- half of a surrogate pair is no character (RFC 3629 §3) ----
+
+  // What slice() leaves of an emoji it cut in two. On Node 20 and 22 it went
+  // out as three bytes that are not UTF-8 (up to 1.4.0). WebSocket messages:
+  // test/ws-conformance.test.mjs.
+  it('text cut in the middle of a surrogate pair is sent as Buffer.from() has it', T, async () => {
+    const cut = 'left \ud83c, right \udf89, 가격 한, 🎉, end \ud83c';
+    const wanted = Buffer.from(cut).toString('latin1');
+    const template = { id: 0 };
+    const onRequest = (reqId, _method, path) => {
+      if (path === '/body') engine.respond(reqId, 200, null, cut);
+      else if (path === '/template') engine.respondPrepared(reqId, template.id, cut);
+      else if (path === '/header') engine.respond(reqId, 200, ['x-cut', cut], 'ok');
+      else {
+        engine.writeHead(reqId, 200, ['content-length', String(2 * wanted.length)]);
+        engine.write(reqId, cut);
+        engine.end(reqId, cut);
+      }
+    };
+    const sid = engine.serve({ onRequest, onAborted() {} }, {});
+    template.id = engine.prepareResponse(sid, 200, null);
+    const port = engine.listen(sid, '127.0.0.1', 0);
+    try {
+      for (const [path, body] of [
+        ['/body', wanted],
+        ['/template', wanted],
+        ['/stream', wanted + wanted],
+        ['/header', 'ok'],
+      ]) {
+        const raw = await rawRequest(port, `GET ${path} HTTP/1.1${CRLF}Host: t${CRLF}Connection: close${CRLF}${CRLF}`);
+        const res = parseResponse(raw);
+        assert.equal(res.body, body, path);
+        if (path === '/header') assert.equal(res.headers['x-cut'], wanted);
+      }
+    } finally {
+      engine.close(sid);
+    }
+  });
+
   // ---- M2: multiple Transfer-Encoding headers -> 400 (smuggling defense) ----
 
   it('two Transfer-Encoding headers (chunked, then bogus) are rejected 400', T, async () => {

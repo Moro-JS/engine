@@ -649,7 +649,12 @@ async function main(argv) {
   }
   const missing = wanted.filter((w) => !made.has(w.name));
   if (missing.length && !(problems && strict)) {
-    console.log(`pgo: plain build of what has no optimised one: ${missing.map((w) => w.name).join(', ')}`);
+    const names = missing.map((w) => w.name).join(', ');
+    console.log(`pgo: plain build of what has no optimised one: ${names}`);
+    // Where the run's page shows it: a slower binary passes every test, and
+    // nobody reads the log of a job that succeeded. (1.4.0's macOS binaries
+    // were published like this, see prelink in tools/boringssl.mjs.)
+    if (process.env.GITHUB_ACTIONS === 'true') console.log(`::warning title=Built without a profile::${names} (why is in the log: "pgo:")`);
     plain(missing);
   }
   if (problems && strict) {

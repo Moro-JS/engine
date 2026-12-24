@@ -190,7 +190,9 @@ describe('@morojs/engine TLS conformance', { skip }, () => {
     await withTlsServer(handler, sslFileOptions(), async (server) => {
       const client = await openRawTls(server.port);
       await client.send(GET());
-      await client.read(); // some bytes arrived
+      // Some bytes arrived: not a read to its time limit, in which a fast
+      // server sends everything there is, and nothing is left to abort.
+      await client.read({ until: (raw) => raw.length > 0 });
       client.destroy();    // abort
       const deadline = Date.now() + 5000;
       while (server.aborted.length === 0 && Date.now() < deadline) {

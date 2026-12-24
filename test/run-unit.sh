@@ -65,10 +65,16 @@ echo "WebSocket unit tests ..."
 $CXX -std=c++20 -O2 "$DIR/websocket-unit.cpp" -o /tmp/moro_wstest
 /tmp/moro_wstest
 
-# permessage-deflate: the only unit that links zlib (system -lz; a widely
-# available dev header on macOS SDK / Linux zlib1g-dev).
+# These two link zlib (system -lz; a widely available dev header on macOS SDK /
+# Linux zlib1g-dev).
 echo "permessage-deflate unit tests ..."
 $CXX -std=c++20 -O2 "$DIR/ws-deflate-unit.cpp" -lz -o /tmp/moro_pmdtest
 /tmp/moro_pmdtest
+
+echo "response compressor unit tests ..."
+# (On x64 it needs what the engine is built for, or there is nothing to test.)
+case "$(uname -m)" in x86_64 | amd64) MARCH=-march=x86-64-v2 ;; *) MARCH= ;; esac
+$CXX -std=c++20 -O2 $MARCH "$DIR/compress-unit.cpp" -lz -o /tmp/moro_cmptest
+/tmp/moro_cmptest
 
 echo "All C++ unit tests passed."

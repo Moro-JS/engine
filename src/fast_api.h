@@ -49,6 +49,7 @@ enum Fn : int {
   kEnd,
   kEndWith,
   kIsAborted,
+  kWsSend,
   kCount
 };
 
@@ -63,7 +64,7 @@ inline uint64_t* slowHits() { return threadState().slowHits; }
 inline const char* fnName(int i) {
   static const char* const names[kCount] = {
       "respondPrepared", "respondPreparedEmpty", "writeHeadPrepared", "write",
-      "end",             "endWith",              "isAborted"};
+      "end",             "endWith",              "isAborted",         "wsSend"};
   return (i >= 0 && i < kCount) ? names[i] : "?";
 }
 
@@ -164,6 +165,18 @@ template <bool Counting>
 bool IsAborted(v8::Local<v8::Value>, uint32_t reqId) {
   if (Counting) ++fastHits()[kIsAborted];
   return Server::lookup(reqId) == nullptr;
+}
+
+// Nothing a send brings about reaches JS from inside it: the close of a peer
+// that is gone or too slow is queued (Server::closeForFailedSend, and the
+// shed in Server::wsSend).
+template <bool Counting>
+bool WsSend(v8::Local<v8::Value>, uint32_t wsId, const v8::FastOneByteString& data, bool isBinary) {
+  if (Counting) ++fastHits()[kWsSend];
+  Connection* c = Server::lookupWs(wsId);
+  if (!c) return false;
+  const Bytes b = bytesOf(data);
+  return c->server->wsSend(c, b.data, b.size, isBinary);
 }
 
 }  // namespace fastcall

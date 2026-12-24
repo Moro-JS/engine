@@ -19,6 +19,7 @@
 #endif
 #include <memory>
 #include <mutex>
+#include <new>
 #include <limits>
 #include <optional>
 #include <string>
@@ -29,6 +30,7 @@
 #include <malloc.h>  // malloc_trim
 #endif
 
+#include "compress.h"
 #include "fast_api.h"
 #include "server.h"
 #include "text.h"
@@ -74,6 +76,20 @@ struct CallbackScopeFor {
   CallbackScopeFor(JsServer* js, Isolate* iso);
 };
 
+// One WebSocket read (cbOnWsRead): the messages of it that wait to be handed
+// to JS together, as the values the application gets. They live in the handle
+// scope of the read.
+struct WsRead {
+  // Not initialised: a read with one message in it, which is most of them,
+  // never touches the room.
+  union {
+    Local<Value> kept[Server::kWsKeep];
+  };
+  uint32_t count = 0;
+  WsRead() {}
+  void keep(Local<Value> message) { new (&kept[count++]) Local<Value>(message); }
+};
+
 struct JsServer {
   Isolate* isolate;
   Global<Context> context;
@@ -88,7 +104,13 @@ struct JsServer {
   Global<Function> onWritable;
   Global<Function> onWsOpen;
   Global<Function> onWsMessage;
+  // The loader's: takes the messages of one read in an array and calls
+  // onWsMessage's function for each (packages/engine/index.js, "messages of
+  // one read"). Empty where every message is handed over by itself.
+  Global<Function> onWsMessages;
   Global<Function> onWsClose;
+  // The read in progress, the innermost one; null outside of one.
+  WsRead* wsRead = nullptr;
   Server* server;
   // The resource object of the Node callback scope every trampoline into JS
   // opens (CallbackScopeFor): one per server, no per-request allocation.
@@ -334,6 +356,19 @@ class HeaderBlockLease {
 // per pair). These never hold state across a JS call within one pair, but
 // buildHeaders itself nests via getters - the lease keeps nesting correct.
 
+// String::Utf8Value for text that goes out, in UTF-8 on every V8. Half of a
+// surrogate pair - what is left of an emoji where a string was cut in the
+// middle of it - is no character: it is sent as U+FFFD, as Buffer.from() has
+// it. V8 before 12.9 (Node 20 and 22) writes bytes for it that are not UTF-8,
+// and a WebSocket client that gets them has to close the connection.
+struct Utf8Text : String::Utf8Value {
+  Utf8Text(Isolate* iso, Local<Value> v) : String::Utf8Value(iso, v) {
+#if !MORO_V8_HAS_VALUE_VIEW
+    if (char* const p = **this) text::replaceSurrogates(p, static_cast<size_t>(length()));
+#endif
+  }
+};
+
 // Borrowed, zero-copy view of a JS value's bytes (string | ArrayBuffer |
 // TypedArray | DataView). A string's UTF-8 lives in the owned Utf8Value
 // member; ArrayBuffer backing stores are external allocations whose data
@@ -499,7 +534,7 @@ class ByteSource {
   size_t size() const { return size_; }
 
  private:
-  std::optional<String::Utf8Value> utf8_;
+  std::optional<Utf8Text> utf8_;
 #if MORO_V8_HAS_VALUE_VIEW
   std::optional<String::ValueView> view_;
 #endif
@@ -659,7 +694,7 @@ static void buildHeaders(Isolate* iso, Local<Context> ctx, Local<Value> v,
     // nested buildHeaders calls use locals per the lease above.
     const char* kd = nullptr;
     int kn = 0;
-    std::optional<String::Utf8Value> kFall;
+    std::optional<Utf8Text> kFall;
     if (kv->IsString() && readAsciiOneByte(iso, kv.As<String>(), kbuf, 4096)) {
       kd = kbuf.data();
       kn = static_cast<int>(kbuf.size());
@@ -670,7 +705,7 @@ static void buildHeaders(Isolate* iso, Local<Context> ctx, Local<Value> v,
     }
     const char* vd = nullptr;
     int vn = 0;
-    std::optional<String::Utf8Value> vFall;
+    std::optional<Utf8Text> vFall;
     if (vv->IsString() && readAsciiOneByte(iso, vv.As<String>(), vbuf, 65536)) {
       vd = vbuf.data();
       vn = static_cast<int>(vbuf.size());
@@ -1047,18 +1082,26 @@ static void cbOnWsOpen(void* user, Connection* c, const std::string& path) {
 // scopes already open.
 static void cbOnWsRead(void* user, Connection* c, char* data, size_t len) {
   JsServer* js = static_cast<JsServer*>(user);
-  if (js->tearingDown || js->wsReadDepth > 0) {
+  if (js->tearingDown) {
     js->server->feedWebSocketFrames(c, data, len);
     return;
   }
   Isolate* iso = js->isolate;
   HandleScope scope(iso);
-  Local<Context> ctx = js->context.Get(iso);
-  Context::Scope cs(ctx);
-  CallbackScopeFor cb(js, iso);
-  js->wsReadDepth++;
-  js->server->feedWebSocketFrames(c, data, len);
-  js->wsReadDepth--;
+  WsRead read;
+  WsRead* const outer = js->wsRead;
+  js->wsRead = &read;
+  if (js->wsReadDepth > 0) {
+    js->server->feedWebSocketFrames(c, data, len);
+  } else {
+    Local<Context> ctx = js->context.Get(iso);
+    Context::Scope cs(ctx);
+    CallbackScopeFor cb(js, iso);
+    js->wsReadDepth++;
+    js->server->feedWebSocketFrames(c, data, len);
+    js->wsReadDepth--;
+  }
+  js->wsRead = outer;
 }
 
 // Opens the per-call scopes a frame needs when it is not inside a read
@@ -1073,52 +1116,91 @@ struct WsCallScopes {
   }
 };
 
+// A message as the application gets it: binary -> ArrayBuffer, text -> string
+// (already UTF-8 validated natively). Empty for a text V8 cannot hold, which
+// is logged and dropped.
+static MORO_ALWAYS_INLINE Local<Value> wsPayload(Isolate* iso, const char* data, size_t len, bool isBinary) {
+  if (isBinary) {
+    Local<ArrayBuffer> ab = ArrayBuffer::New(iso, len);
+    if (len) memcpy(ab->Data(), data, len);
+    return ab;
+  }
+  Local<String> text;
+  // The len > INT_MAX check runs BEFORE the cast: a length past 2 GiB would
+  // cast negative (V8 reads `data` as NUL-terminated and over-reads) or, just
+  // past 2^32, wrap to a small positive length (silent truncation). Either
+  // way it must never reach NewFromUtf8; take the drop-and-log path instead.
+  // A pure-ASCII payload (the parser already validated the UTF-8) is built
+  // as a one-byte string straight from the bytes, skipping the UTF-8
+  // decode; anything else takes NewFromUtf8.
+  const bool ascii = text::isAscii(reinterpret_cast<const uint8_t*>(data), len);
+  if (len > static_cast<size_t>(INT_MAX) ||
+      !(ascii ? String::NewFromOneByte(iso, reinterpret_cast<const uint8_t*>(data),
+                                       v8::NewStringType::kNormal, static_cast<int>(len))
+              : String::NewFromUtf8(iso, data, v8::NewStringType::kNormal,
+                                    static_cast<int>(len)))
+           .ToLocal(&text)) {
+    // Payload exceeds V8's string cap (an operator raised wsMaxMessageSize
+    // past ~512MB) or allocation failed: drop the message rather than
+    // abort the process (ToLocalChecked) or deliver a truncated lie.
+    fprintf(stderr,
+            "[morojs-engine] dropping %zu-byte text message: exceeds V8 "
+            "string limits\n",
+            len);
+    return Local<Value>();
+  }
+  return text;
+}
+
+// One message, handed over by itself.
+static void callOnWsMessage(JsServer* js, Isolate* iso, Local<Context> ctx, Connection* c, Local<Value> payload) {
+  TryCatch tc(iso);
+  Local<Value> argv[3] = {Integer::NewFromUnsigned(iso, c->wsId), payload,
+                          v8::Boolean::New(iso, !payload->IsString())};
+  if (js->onWsMessage.Get(iso)->Call(ctx, ctx->Global(), 3, argv).IsEmpty()) { /* threw: reported below */ }
+  reportCaught(iso, tc, "onWsMessage");
+}
+
 static void cbOnWsMessage(void* user, Connection* c, const char* data,
-                          size_t len, bool isBinary) {
+                          size_t len, bool isBinary, bool keep) {
   JsServer* js = static_cast<JsServer*>(user);
   if (js->tearingDown) return;
   if (js->onWsMessage.IsEmpty()) return;
   Isolate* iso = js->isolate;
+  if (keep) {
+    // In the handle scope of the read, whose scopes are all open (cbOnWsRead).
+    Local<Value> payload = wsPayload(iso, data, len, isBinary);
+    if (!payload.IsEmpty()) js->wsRead->keep(payload);
+    return;
+  }
   HandleScope scope(iso);
   Local<Context> ctx = js->context.Get(iso);
   WsCallScopes scopes(js, iso, ctx);
-  TryCatch tc(iso);
-  // Binary -> ArrayBuffer, text -> string (already UTF-8 validated natively)
-  Local<Value> payload;
-  if (isBinary) {
-    Local<ArrayBuffer> ab = ArrayBuffer::New(iso, len);
-    if (len) memcpy(ab->Data(), data, len);
-    payload = ab;
-  } else {
-    Local<String> text;
-    // The len > INT_MAX check runs BEFORE the cast: a length past 2 GiB would
-    // cast negative (V8 reads `data` as NUL-terminated and over-reads) or, just
-    // past 2^32, wrap to a small positive length (silent truncation). Either
-    // way it must never reach NewFromUtf8; take the drop-and-log path instead.
-    // A pure-ASCII payload (the parser already validated the UTF-8) is built
-    // as a one-byte string straight from the bytes, skipping the UTF-8
-    // decode; anything else takes NewFromUtf8.
-    const bool ascii = text::isAscii(reinterpret_cast<const uint8_t*>(data), len);
-    if (len > static_cast<size_t>(INT_MAX) ||
-        !(ascii ? String::NewFromOneByte(iso, reinterpret_cast<const uint8_t*>(data),
-                                         v8::NewStringType::kNormal, static_cast<int>(len))
-                : String::NewFromUtf8(iso, data, v8::NewStringType::kNormal,
-                                      static_cast<int>(len)))
-             .ToLocal(&text)) {
-      // Payload exceeds V8's string cap (an operator raised wsMaxMessageSize
-      // past ~512MB) or allocation failed: drop the message rather than
-      // abort the process (ToLocalChecked) or deliver a truncated lie.
-      fprintf(stderr,
-              "[morojs-engine] dropping %zu-byte text message: exceeds V8 "
-              "string limits\n",
-              len);
-      return;
-    }
-    payload = text;
+  Local<Value> payload = wsPayload(iso, data, len, isBinary);
+  if (!payload.IsEmpty()) callOnWsMessage(js, iso, ctx, c, payload);
+}
+
+// What was kept is due: one call for all of it. The loader's function calls
+// the application for each message, reports what it throws the way
+// reportCaught does, and stops when the socket is closed (cbOnWsClose reaches
+// it first).
+static void cbOnWsFlush(void* user, Connection* c) {
+  JsServer* js = static_cast<JsServer*>(user);
+  if (js->tearingDown || js->wsRead == nullptr) return;
+  WsRead& read = *js->wsRead;
+  const uint32_t count = read.count;
+  read.count = 0;
+  if (count == 0) return;
+  Isolate* iso = js->isolate;
+  HandleScope scope(iso);
+  Local<Context> ctx = js->context.Get(iso);
+  if (count == 1) {
+    callOnWsMessage(js, iso, ctx, c, read.kept[0]);
+    return;
   }
-  Local<Value> argv[3] = {Integer::NewFromUnsigned(iso, c->wsId), payload,
-                          v8::Boolean::New(iso, isBinary)};
-  if (js->onWsMessage.Get(iso)->Call(ctx, ctx->Global(), 3, argv).IsEmpty()) { /* threw: reported below */ }
+  TryCatch tc(iso);
+  Local<Value> argv[2] = {Integer::NewFromUnsigned(iso, c->wsId), v8::Array::New(iso, read.kept, count)};
+  if (js->onWsMessages.Get(iso)->Call(ctx, ctx->Global(), 2, argv).IsEmpty()) { /* threw: reported below */ }
   reportCaught(iso, tc, "onWsMessage");
 }
 
@@ -1163,12 +1245,13 @@ static void cbOnWsClose(void* user, Connection* c, int code) {
 
 // _reportCaught(which, error): what a dispatch trampoline (the loader's) does
 // with an exception the application's callback threw - the line reportCaught
-// prints. `which`: 0 a request, abort or drain callback, 1 onRequestBatch.
+// prints. `which`: 0 a request, abort or drain callback, 1 onRequestBatch,
+// 2 onWsMessage.
 static void ReportCaught(const FunctionCallbackInfo<Value>& args) {
   Isolate* iso = args.GetIsolate();
   if (args.Length() < 2) return;
-  const bool batch = args[0]->IsInt32() && args[0].As<Int32>()->Value() == 1;
-  printThrown(iso, args[1], batch ? "onRequestBatch" : "handler");
+  const int which = args[0]->IsInt32() ? args[0].As<Int32>()->Value() : 0;
+  printThrown(iso, args[1], which == 1 ? "onRequestBatch" : which == 2 ? "onWsMessage" : "handler");
 }
 
 // _batchDone(): the batch trampoline's notice that the application's
@@ -1384,6 +1467,7 @@ static void Serve(const FunctionCallbackInfo<Value>& args) {
   grab("onWritable", js->onWritable);
   grab("onWsOpen", js->onWsOpen);
   grab("onWsMessage", js->onWsMessage);
+  if (js->viaTrampoline) grab("_onWsMessages", js->onWsMessages);
   grab("onWsClose", js->onWsClose);
 
   HttpLimits limits;
@@ -1610,6 +1694,7 @@ static void Serve(const FunctionCallbackInfo<Value>& args) {
 
   scb.onWsOpen = cbOnWsOpen;
   scb.onWsMessage = cbOnWsMessage;
+  if (g_batchEnabled && !js->onWsMessages.IsEmpty()) scb.onWsFlush = cbOnWsFlush;
   scb.onWsBinaryOwned = cbOnWsBinaryOwned;
   scb.onWsClose = cbOnWsClose;
   scb.onWsRead = cbOnWsRead;
@@ -2273,6 +2358,131 @@ static void RespondPreparedEmpty(const FunctionCallbackInfo<Value>& args) {
   c->server->respondTemplate(c, tplId, nullptr, 0);
 }
 
+// ---- compressed responses (compress.h) ----
+
+#if defined(MORO_COMPRESS)
+struct BodyPacker {
+  compress::Packer packer;
+  std::unique_ptr<uint8_t[]> out;
+  size_t room = 0;
+};
+
+// The encodings as JS names them: 1 is gzip, 2 is br (RFC 9110 §8.4.1).
+static bool encodingFrom(Local<Value> v, Local<Context> ctx, compress::Format* format) {
+  const uint32_t n = v->Uint32Value(ctx).FromMaybe(0);
+  if (n != 1 && n != 2) return false;
+  *format = n == 1 ? compress::Format::Gzip : compress::Format::Brotli;
+  return true;
+}
+
+// The body, compressed, in a buffer of the thread: valid until the next call.
+// Empty when there is no memory for it.
+static std::string_view packBody(const char* data, size_t size, compress::Format format) {
+  ThreadState& state = threadState();
+  BodyPacker* p = static_cast<BodyPacker*>(state.packer);
+  if (p == nullptr) {
+    p = new (std::nothrow) BodyPacker();
+    if (p == nullptr) return {};
+    state.packer = p;
+    state.freePacker = [](void* mine) { delete static_cast<BodyPacker*>(mine); };
+  }
+  const size_t need = compress::Packer::bound(size);
+  if (need > p->room) {
+    // Not less than what the usual body takes, so that it is asked for once.
+    const size_t room = std::max<size_t>(need, 20 * 1024);
+    p->out.reset(new (std::nothrow) uint8_t[room]);
+    p->room = p->out == nullptr ? 0 : room;
+    if (p->out == nullptr) return {};
+  }
+  const size_t packed = p->packer.pack(format, reinterpret_cast<const uint8_t*>(data), size, p->out.get());
+  return {reinterpret_cast<const char*>(p->out.get()), packed};
+}
+
+// A buffer made for one very large body is not kept for the next small one.
+static void packDone() {
+  BodyPacker* p = static_cast<BodyPacker*>(threadState().packer);
+  if (p == nullptr || p->room <= 256 * 1024) return;
+  p->out.reset();
+  p->room = 0;
+}
+#endif
+
+// respondPreparedCompressed(reqId, tplId, body, encoding) -> boolean
+//
+// respondPrepared() with the body compressed. The template's headers have to
+// say so (Content-Encoding, Vary). False if the body would not have become
+// smaller, or cannot be compressed here: then nothing has been sent, and the
+// caller answers in the ordinary way.
+static void RespondPreparedCompressed(const FunctionCallbackInfo<Value>& args) {
+  args.GetReturnValue().Set(false);
+#if defined(MORO_COMPRESS)
+  Isolate* iso = args.GetIsolate();
+  Local<Context> ctx = iso->GetCurrentContext();
+  const uint32_t tplId = args[1]->Uint32Value(ctx).FromMaybe(0);
+  compress::Format format;
+  if (!encodingFrom(args[3], ctx, &format)) return;
+  Connection* c = connFrom(args);
+  if (!c) return;
+  ByteSource body(iso, args[2]);
+  if (body.size() == 0) return;
+  const std::string_view packed = packBody(body.data(), body.size(), format);
+  if (!packed.empty() && packed.size() < body.size()) {
+    c->server->respondTemplate(c, tplId, packed.data(), packed.size());
+    args.GetReturnValue().Set(true);
+  }
+  packDone();
+#endif
+}
+
+// respondCompressed(reqId, status, headersFlat|null, body, encoding) -> boolean
+//
+// respond() in the same way.
+static void RespondCompressed(const FunctionCallbackInfo<Value>& args) {
+  args.GetReturnValue().Set(false);
+#if defined(MORO_COMPRESS)
+  Isolate* iso = args.GetIsolate();
+  Local<Context> ctx = iso->GetCurrentContext();
+  const int status = args[1]->Int32Value(ctx).FromMaybe(200);
+  compress::Format format;
+  if (!encodingFrom(args[4], ctx, &format)) return;
+  HeaderBlockLease headersLease;
+  std::string& headers = headersLease.get();
+  long long customCL = -1;
+  buildHeaders(iso, ctx, args[2], headers, customCL);
+  Connection* c = connFrom(args);  // after what can run JS, see Respond
+  if (!c) return;
+  ByteSource body(iso, args[3]);
+  if (body.size() == 0) return;
+  const std::string_view packed = packBody(body.data(), body.size(), format);
+  if (!packed.empty() && packed.size() < body.size()) {
+    c->server->respond(c, status, headers, -1, packed.data(), packed.size());
+    args.GetReturnValue().Set(true);
+  }
+  packDone();
+#endif
+}
+
+// compress(body, encoding) -> ArrayBuffer | undefined
+static void Compress(const FunctionCallbackInfo<Value>& args) {
+#if defined(MORO_COMPRESS)
+  Isolate* iso = args.GetIsolate();
+  compress::Format format;
+  if (!encodingFrom(args[1], iso->GetCurrentContext(), &format)) return;
+  std::string_view packed;
+  {
+    ByteSource body(iso, args[0]);
+    if (!body.valid()) return;
+    packed = packBody(body.data(), body.size(), format);
+  }
+  if (!packed.empty()) {
+    Local<ArrayBuffer> result = ArrayBuffer::New(iso, packed.size());
+    std::memcpy(result->Data(), packed.data(), packed.size());
+    args.GetReturnValue().Set(result);
+  }
+  packDone();
+#endif
+}
+
 // writeHeadPrepared(reqId, tplId) - writeHead() with a template (streaming).
 static void WriteHeadPrepared(const FunctionCallbackInfo<Value>& args) {
   if (g_countCalls) ++fastcall::slowHits()[fastcall::kWriteHeadPrepared];
@@ -2315,6 +2525,7 @@ static Connection* wsFrom(const FunctionCallbackInfo<Value>& args) {
 
 // wsSend(wsId, data, isBinary) -> boolean backpressure
 static void WsSend(const FunctionCallbackInfo<Value>& args) {
+  if (g_countCalls) ++fastcall::slowHits()[fastcall::kWsSend];
   Isolate* iso = args.GetIsolate();
   Connection* c = wsFrom(args);
   if (!c) { args.GetReturnValue().Set(false); return; }
@@ -2347,7 +2558,7 @@ static void WsClose(const FunctionCallbackInfo<Value>& args) {
     code = args[1]->Int32Value(ctx).FromMaybe(1000);
   std::string reason;
   if (args.Length() >= 3 && args[2]->IsString()) {
-    String::Utf8Value r(iso, args[2]);
+    Utf8Text r(iso, args[2]);
     if (*r) reason.assign(*r, r.length());
   }
   c->server->wsClose(c, code, reason.data(), reason.size());
@@ -2402,6 +2613,10 @@ static void WsGetQuery(const FunctionCallbackInfo<Value>& args) {
 // not on a request path; the heap grows again as load needs it.
 static void TrimMemory(const FunctionCallbackInfo<Value>& args) {
   args.GetIsolate()->LowMemoryNotification();
+  ThreadState& state = threadState();
+  if (state.freePacker != nullptr) state.freePacker(state.packer);
+  state.packer = nullptr;
+  state.freePacker = nullptr;
 #if defined(__GLIBC__)
   malloc_trim(0);
 #endif
@@ -2558,7 +2773,8 @@ static void Probe(const FunctionCallbackInfo<Value>& args) {
   // close(serverId, callback): told when everything of the server is gone.
   setCap("closeCallback", true);
   // V8 fast API calls installed on the hot entry points (respondPrepared,
-  // respondPreparedEmpty, writeHeadPrepared, write, end, endWith, isAborted).
+  // respondPreparedEmpty, writeHeadPrepared, write, end, endWith, isAborted,
+  // wsSend).
   setCap("fastCalls", g_fastInstalled);
   // Batched pipelined dispatch: getBatchBuffers()/getPath() and the
   // onRequestBatch callback (Server::dispatchBatch).
@@ -2575,6 +2791,13 @@ static void Probe(const FunctionCallbackInfo<Value>& args) {
   setCap("wsAutoUpgradeBatch", true);
   // trimMemory() exists.
   setCap("memoryTrim", true);
+  // compress(), respondCompressed() and respondPreparedCompressed(): bodies
+  // in gzip and Brotli from the engine's own compressor (compress.h).
+#if defined(MORO_COMPRESS)
+  setCap("compression", compress::Packer::supported());
+#else
+  setCap("compression", false);
+#endif
   // A connection between requests holds no parser and no request buffers
   // (Server::rest): what a held keep-alive connection costs is its socket.
   setCap("restingConnections", true);
@@ -2765,6 +2988,7 @@ MORO_FASTDEF(Write)
 MORO_FASTDEF(End)
 MORO_FASTDEF(EndWith)
 MORO_FASTDEF(IsAborted)
+MORO_FASTDEF(WsSend)
 #undef MORO_FASTDEF
 #define MORO_FAST(Name) &kFast_##Name, &kFastC_##Name
 static const v8::CFunction kFast_BatchDone = v8::CFunction::Make(&FastBatchDone);
@@ -2804,10 +3028,13 @@ static const ExportDef kExports[] = {
     {"releaseTemplates", ReleaseTemplates, nullptr, nullptr},
     {"respondPrepared", RespondPrepared, MORO_FAST(RespondPrepared)},
     {"respondPreparedEmpty", RespondPreparedEmpty, MORO_FAST(RespondPreparedEmpty)},
+    {"respondPreparedCompressed", RespondPreparedCompressed, nullptr, nullptr},
+    {"respondCompressed", RespondCompressed, nullptr, nullptr},
+    {"compress", Compress, nullptr, nullptr},
     {"writeHeadPrepared", WriteHeadPrepared, MORO_FAST(WriteHeadPrepared)},
     {"endWith", EndWith, MORO_FAST(EndWith)},
     {"upgradeToWebSocket", UpgradeToWebSocket, nullptr, nullptr},
-    {"wsSend", WsSend, nullptr, nullptr},
+    {"wsSend", WsSend, MORO_FAST(WsSend)},
     {"wsClose", WsClose, nullptr, nullptr},
     {"setWsAutoUpgrade", SetWsAutoUpgrade, nullptr, nullptr},
     {"wsGetHeaders", WsGetHeaders, nullptr, nullptr},

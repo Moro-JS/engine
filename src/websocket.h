@@ -350,6 +350,23 @@ class WsParser {
     while (i < len) {
       switch (state_) {
         case State::Header: {
+          // Most frames are a short message of their own that has arrived
+          // whole: taken in one step. Any other frame, and one that breaks a
+          // rule of its header, goes through the states below.
+          if (hdrHave_ == 0 && len - i >= kShortHeader) {
+            uint8_t* const p = data + i;
+            const size_t n = shortFrame(p, len - i);
+            if (n != kNotShort) {
+              if (n == kNotText) {
+                failCode_ = 1007;  // §7.4.1: Invalid frame payload data
+                return fail();
+              }
+              i += kShortHeader + n;
+              readLeft_ = len - i;
+              onMessage(std::string_view(reinterpret_cast<char*>(p) + kShortHeader, n), p[0] == 0x82, false);
+              break;
+            }
+          }
           // §5.2: first two header bytes — FIN/RSV/opcode and MASK/len7.
           hdr_[hdrHave_++] = data[i++];
           if (hdrHave_ == 2 && !beginFrame()) return fail();
@@ -520,6 +537,47 @@ class WsParser {
     for (; k < n; ++k) {
       p[k] = char(uint8_t(p[k]) ^ mask[(pos + k) & 3]);
     }
+  }
+
+  // The two header bytes of a short frame (§5.2) and its masking key.
+  static constexpr size_t kShortHeader = 6;
+  static constexpr size_t kNotShort = SIZE_MAX;     // shortFrame(): some other frame
+  static constexpr size_t kNotText = SIZE_MAX - 1;  // ...a text that is not UTF-8
+
+  // `p` is at a frame boundary with kShortHeader bytes there at least. A frame
+  // with FIN, a text or binary opcode, no RSV bit, a mask and 125 bytes or
+  // fewer, all of them in the buffer, while no fragmented message is in
+  // progress, is a whole message: its payload is unmasked in place (§5.3),
+  // validated if it is text (§5.6), and its length returned. The state is as
+  // it was: at a frame boundary.
+  size_t shortFrame(uint8_t* p, size_t avail) {
+    const uint32_t kind = p[0];
+    const size_t n = p[1] & 0x7F;
+    if ((kind != 0x81 && kind != 0x82) || !(p[1] & 0x80) || n > 125 || avail - kShortHeader < n ||
+        n > limits_.maxMessageSize || inMessage_) {
+      return kNotShort;
+    }
+    uint32_t mask;
+    std::memcpy(&mask, p + 2, 4);
+    const uint64_t key = (static_cast<uint64_t>(mask) << 32) | mask;
+    uint8_t* const b = p + kShortHeader;
+    uint64_t seen = 0;  // of every byte's high bit, whether one was set
+    size_t k = 0;
+    for (; k + 8 <= n; k += 8) {
+      uint64_t w;
+      std::memcpy(&w, b + k, 8);
+      w ^= key;
+      std::memcpy(b + k, &w, 8);
+      seen |= w;
+    }
+    for (; k < n; ++k) {
+      b[k] = uint8_t(b[k] ^ p[2 + (k & 3)]);
+      seen |= b[k];
+    }
+    if (kind == 0x81 && (seen & 0x8080808080808080ull)) {
+      if (!utf8_.accept(std::string_view(reinterpret_cast<char*>(b), n)) || !utf8_.complete()) return kNotText;
+    }
+    return n;
   }
 
   // Both base header bytes are in hdr_; validate them and decide what the

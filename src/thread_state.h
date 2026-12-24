@@ -60,7 +60,8 @@ struct ThreadState {
   uint32_t reqCounter = 0;
   FlatMap<Connection*> requests;
   uint32_t wsCounter = 0;
-  std::unordered_map<uint32_t, Connection*> webSockets;
+  // Small to begin with: most servers have no WebSocket at all.
+  FlatMap<Connection*> webSockets{64};
   // The thread's event loops (Server::loopSlots): their slots are a type of
   // server.h's, made there at first use and freed here.
   void* loopSlots = nullptr;
@@ -87,9 +88,14 @@ struct ThreadState {
   // the batch trampoline's "JS has left its loop" notice (_batchDone).
   JsServer* batchJs = nullptr;
 
+  // binding.cpp: the compressor of respondCompressed() and its like, with the
+  // buffer it writes to. Made for the first body that is to be compressed.
+  void* packer = nullptr;
+  void (*freePacker)(void*) = nullptr;
+
   // fast_api.h: the UTF-8 scratch of a Latin-1 body, and the call counters
   // probe().fastCallStats reports.
-  static constexpr int kFastFns = 7;
+  static constexpr int kFastFns = 8;
   std::string fastBodyScratch;
   uint64_t fastHits[kFastFns] = {};
   uint64_t slowHits[kFastFns] = {};
@@ -99,6 +105,7 @@ struct ThreadState {
   ThreadState& operator=(const ThreadState&) = delete;
   ~ThreadState() {
     if (freeLoopSlots != nullptr) freeLoopSlots(loopSlots);
+    if (freePacker != nullptr) freePacker(packer);
   }
 };
 

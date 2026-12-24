@@ -304,13 +304,18 @@ describe('an aborted request is released before its handler is told', { skip }, 
       s.on('error', () => {});
       s.write('GET / HTTP/1.1\\r\\nHost: t\\r\\n\\r\\n');
       s.pause();
-      for (let i = 0; i < 300 && waiters.size === 0; i++) await sleep(10);  // the handler is waiting for room
-      // ... and stays waiting: the kernel holds what it wrote. (Where the
-      // peer's not reading never holds the writer up, as on Windows
-      // loopback, a wait is only the moment a write is still on its way.)
-      const writesBefore = seen.writes;
-      await sleep(200);
-      const waiting = waiters.size === 1 && seen.writes === writesBefore;
+      // The handler is waiting for room, and stays waiting: twenty looks in a
+      // row see no further write. The kernel's buffers grow in steps, and on
+      // a busy machine there is time between two of them, so one wait is not
+      // yet the last. (Where the peer's not reading never holds the writer
+      // up, as on Windows loopback, the handler gets to its end.)
+      let writes = -1, same = 0;
+      for (let i = 0; i < 600 && same < 20 && !seen.finished; i++) {
+        if (waiters.size === 1 && seen.writes === writes) same++;
+        else { same = 0; writes = seen.writes; }
+        await sleep(10);
+      }
+      const waiting = same === 20;
       if (how === 'client') s.destroy();
       else engine.close(sid);
       for (let i = 0; i < 200 && !seen.finished; i++) await sleep(10);

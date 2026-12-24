@@ -42,6 +42,8 @@
 //                  fragmented message, one publisher fanned out to 32
 //                  subscribers
 //   ws-deflate     the echo and the fan-out with permessage-deflate
+//   compress       response bodies in gzip and Brotli: JSON of several shapes,
+//                  a page, a style sheet, 200 bytes to 60 KB
 //   tls            the request shapes above over TLS, new connections (the
 //                  handshake), WebSocket over TLS
 //   http2          prior knowledge and over TLS: GET and POST, a response
@@ -93,6 +95,7 @@ export const TRAINING_GROUPS = [
   { name: 'http1-requests', share: 0.12, weight: 1 },
   { name: 'websocket', share: 0.05, weight: 8 },
   { name: 'ws-deflate', share: 0.025, weight: 8 },
+  { name: 'compress', share: 0.05, weight: 1 },
   { name: 'tls', share: 0.07, weight: 4 },
   { name: 'http2', share: 0.05, weight: 2 },
   { name: 'http3', share: 0.05, weight: 2 },
@@ -781,6 +784,85 @@ async function runGroup(group, scale) {
     engine.close(s.sid);
   }
 
+  // ---- compressed response bodies ----
+  // As different as what servers send, and never the same one twice in a row:
+  // the profile is to say how often each way is taken, not how one body goes.
+  async function trainCompress() {
+    if (!caps.compression) return skipped('no compressor in this binary');
+    let seed = 12345;
+    const below = (m) => (seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff) % m;
+    const pick = (list) => list[below(list.length)];
+    const many = (count, make) => Array.from({ length: count }, (_, i) => make(i));
+    const record = (id) => ({
+      id,
+      name: `${pick(['Alpha', 'Beta', 'Gamma', 'Delta', 'Omega'])} ${pick(['Widget', 'Gadget', 'Device', 'Módulo'])} ${below(1000)}`,
+      category: pick(['electronics', 'books', 'garden', 'toys']),
+      price: below(100000) / 100,
+      quantity: below(500),
+      active: below(3) > 0,
+      tags: [pick(['fast', 'new', 'eco']), pick(['sale', 'top'])],
+      rating: { score: below(50), count: below(2000) },
+    });
+    const user = (index) => ({
+      id: `${below(1e9).toString(16)}-${below(1e9).toString(16)}`,
+      index,
+      email: `user${below(1e6)}@example.com`,
+      createdAt: new Date(1.7e12 + below(1e9) * 60).toISOString(),
+      roles: ['viewer', 'editor'].slice(below(2)),
+    });
+    const bodies = [];
+    for (let i = 0; i < 60; i++) {
+      bodies.push(JSON.stringify({ items: many(pick([1, 5, 25, 40, 50]), record), count: i }));
+      if (i % 3 === 0) bodies.push(JSON.stringify({ success: true, data: many(pick([2, 10, 60]), user) }));
+      if (i % 6 === 0) bodies.push(JSON.stringify(many(12, record), null, 2));
+      if (i % 6 === 1) bodies.push(`<!DOCTYPE html><html><head><title>List</title></head><body><table>${many(80, (j) => `<tr><td>${j}</td><td>${record(j).name} &amp; more</td></tr>\n`).join('')}</table></body></html>`);
+      if (i % 6 === 2) bodies.push(many(70, (j) => `.${pick(['card', 'button', 'nav'])}-${j} { margin: ${below(40)}px ${below(9)}rem; color: #${below(0xffffff).toString(16)}; }\n`).join(''));
+      if (i % 12 === 3) bodies.push(JSON.stringify({ items: many(330, record) }));
+      if (i % 12 === 4) bodies.push(Buffer.from(many(6000, () => below(256))));
+    }
+    phase('compress()');
+    for (let i = 0; i < n(12000); i++) engine.compress(bodies[(i * 7) % bodies.length], 1 + (i % 2));
+    phase('responses');
+    const templates = [];
+    const nameOf = (encoding) => (encoding === 1 ? 'gzip' : 'br');
+    let next = 0;
+    const sid = engine.serve({
+      onRequest(reqId) {
+        const i = next++;
+        const encoding = 1 + (i % 2);
+        const body = bodies[(i * 5) % bodies.length];
+        const sent =
+          i % 4 === 3
+            ? engine.respondCompressed(reqId, 200, [...HEADERS, 'content-encoding', nameOf(encoding), 'x-request-id', String(i)], body, encoding)
+            : engine.respondPreparedCompressed(reqId, templates[encoding], body, encoding);
+        if (!sent) engine.respond(reqId, 200, null, body);
+      },
+      onAborted() {},
+    });
+    for (const encoding of [1, 2]) templates[encoding] = engine.prepareResponse(sid, 200, [...HEADERS, 'content-encoding', nameOf(encoding), 'vary', 'Accept-Encoding']);
+    const connect = plainConnect(engine.listen(sid, '127.0.0.1', 0));
+    // The responses are of all lengths, so each is read to where it ends.
+    await new Promise((resolve, reject) => {
+      let left = n(2000);
+      let got = Buffer.alloc(0);
+      const sock = connect(() => sock.write(req('GET', '/')));
+      sock.on('data', (d) => {
+        got = got.length === 0 ? d : Buffer.concat([got, d]);
+        const head = got.indexOf('\r\n\r\n');
+        if (head === -1) return;
+        const length = Number(/content-length: (\d+)/i.exec(got.toString('latin1', 0, head))[1]);
+        if (got.length < head + 4 + length) return;
+        got = Buffer.alloc(0);
+        if (--left > 0) return sock.write(req('GET', '/'));
+        sock.destroy();
+        resolve();
+      });
+      sock.on('error', reject);
+      sock.on('close', () => left > 0 && reject(new Error('the server closed a training connection (compress)')));
+    });
+    engine.close(sid);
+  }
+
   // ---- one transport, a mix of every protocol ----
   async function trainTransportMix() {
     const s = startServer({});
@@ -826,6 +908,7 @@ async function runGroup(group, scale) {
     'http1-requests': trainHttp1Requests,
     websocket: trainWebSocket,
     'ws-deflate': trainWsDeflate,
+    compress: trainCompress,
     tls: trainTls,
     http2: trainHttp2,
     http3: trainHttp3,

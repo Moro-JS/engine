@@ -104,6 +104,9 @@ export let prepareResponse = (...a) => (prepareResponse = engine.prepareResponse
 export let releaseTemplates = (...a) => (releaseTemplates = engine.releaseTemplates)(...a);
 export let respondPrepared = (...a) => (respondPrepared = engine.respondPrepared)(...a);
 export let respondPreparedEmpty = (...a) => (respondPreparedEmpty = engine.respondPreparedEmpty)(...a);
+export let respondPreparedCompressed = (...a) => (respondPreparedCompressed = engine.respondPreparedCompressed)(...a);
+export let respondCompressed = (...a) => (respondCompressed = engine.respondCompressed)(...a);
+export let compress = (...a) => (compress = engine.compress)(...a);
 export let writeHeadPrepared = (...a) => (writeHeadPrepared = engine.writeHeadPrepared)(...a);
 export let endWith = (...a) => (endWith = engine.endWith)(...a);
 export let upgradeToWebSocket = (...a) => (upgradeToWebSocket = engine.upgradeToWebSocket)(...a);

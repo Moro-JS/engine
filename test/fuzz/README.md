@@ -17,12 +17,13 @@ FUZZ_MODE=merge sh test/fuzz/run.sh pmd   # minimize a target's corpus in place
 | ------ | ----------------------- | ------------------------------- |
 | `http` | `fuzz_http_parser.cc`   | HTTP/1.1 request parsing/framing |
 | `httpdiff` | `fuzz_http_diff.cc` | The HTTP/1.1 parser's three paths (buffered, in-place with stored headers, in-place storing nothing) against each other, whole and split: any difference in status, request or leftover aborts |
-| `ws`   | `fuzz_websocket.cc`     | WebSocket framing/masking/UTF-8  |
+| `ws`   | `fuzz_websocket.cc`     | WebSocket framing/masking/UTF-8, in pieces and whole: any difference in messages, control frames or the failure aborts |
 | `http2` | `fuzz_http2.cc`        | HTTP/2 session and HPACK (`src/http2.h`), with a host that answers at once, later, or never, writes its answers whole or in pieces, and stops the session part-way through its input - which must change nothing but when things happen |
 | `http3` | `fuzz_http3.cc`        | HTTP/3 session (`src/http3.h`), over the unit tests' transport (`test/http3_wire.h`), whose checks trap: lent memory unchanged until acknowledged, nothing credited that did not arrive, no write after an end, and nothing left waiting or held when all is over |
 | `qpack` | `fuzz_qpack.cc`        | QPACK decoder (`src/qpack.h`): the same bytes to two of them, whole and one at a time, which must agree on everything |
 | `tls`  | `fuzz_tls_transport.cc` | TLS pump state machine (`src/tls.h`) |
 | `pmd`  | `fuzz_ws_deflate.cc`    | permessage-deflate inflate path (`src/ws_deflate.h`) |
+| `compress` | `fuzz_compress.cc`  | Response compressor (`src/compress.h`): the input is the body, compressed in both formats; the gzip has to decode to it |
 
 ## Seed corpora (`corpus/<target>/`)
 

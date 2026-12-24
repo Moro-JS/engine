@@ -26,6 +26,7 @@ import net from 'node:net';
 import v8 from 'node:v8';
 import { spawnSync } from 'node:child_process';
 import { loadEngine } from './helpers.mjs';
+import { connect } from './ws-handover-subject.mjs';
 
 const engine = await loadEngine();
 const info = engine ? engine.probe() : null;
@@ -253,6 +254,60 @@ describe('V8 fast API calls', { skip }, () => {
       const slow = await exchange(port, req('/stream-slow'));
       assert.equal(stripDate(stream), stripDate(slow), 'streamed bytes: fast path == regular path');
     } finally {
+      engine.close(sid);
+    }
+  });
+
+  it('wsSend: a one-byte text goes fast, anything else slow, and the frame is the same', TF, async () => {
+    const { wsSend } = engine;
+    const hot = makeOptimised(['wsSend'], `function hot(wsId, data, isBinary) { return wsSend(wsId, data, isBinary); }`)(wsSend);
+    let wsId = 0;
+    const sid = engine.serve({
+      onRequest: (reqId) => engine.upgradeToWebSocket(reqId),
+      onAborted() {},
+      onWsOpen: (id) => (wsId = id),
+      onWsMessage() {},
+      onWsClose() {},
+    });
+    const client = await connect(engine.listen(sid, '127.0.0.1', 0));
+    try {
+      await client.opened();
+      for (let i = 0; i < 3; i++) hot(wsId, 'warm up', false);
+      optimise(hot);
+      const cons = (a, b) => a + b;
+      // [what, payload, as binary, does it go fast]
+      const sends = [
+        ['ASCII', 'plain ascii', false, true],
+        ['empty', '', false, true],
+        ['Latin-1', 'caf\xe9 \xff', false, true],
+        ['long', Buffer.alloc(40000, 'x').toString('latin1'), false, true], // ('x'.repeat() is a tree of halves)
+        ['a text sent as binary', 'bytes', true, true],
+        ['two bytes a character', 'na\u00efve \u65e5\u672c', false, false],
+        ['a string of two halves', cons('left half of it, '.repeat(3), String(Date.now()).repeat(3)), false, false],
+        ['bytes', Buffer.from([0, 255, 10]), true, false],
+      ];
+      await client.until(() => client.frames.length === 3, 'the first frames');
+      for (const [what, data, isBinary, fast] of sends) {
+        const before = stats().wsSend;
+        assert.equal(hot(wsId, data, isBinary), true, what);
+        const after = stats().wsSend;
+        assert.equal(after.fast - before.fast, fast ? 1 : 0, `${what}: fast ${JSON.stringify({ before, after })}`);
+        assert.equal(after.slow - before.slow, fast ? 0 : 1, `${what}: slow ${JSON.stringify({ before, after })}`);
+        // ...and once more through the regular callback, for the bytes.
+        assert.equal(Reflect.apply(wsSend, undefined, [wsId, data, isBinary]), true);
+      }
+      await client.until(() => client.frames.length === 3 + 2 * sends.length, 'every frame');
+      sends.forEach(([what, data, isBinary], i) => {
+        const [one, other] = client.frames.slice(3 + 2 * i);
+        assert.equal(one.op, isBinary ? 2 : 1, what);
+        assert.ok(one.payload.equals(Buffer.from(data)), `${what}: the payload`);
+        assert.ok(one.op === other.op && one.payload.equals(other.payload), `${what}: the same either way`);
+      });
+      const before = stats().wsSend;
+      assert.equal(hot(0xfffffff, 'nobody', false), false, 'an id that is no socket');
+      assert.ok(stats().wsSend.fast > before.fast);
+    } finally {
+      client.socket.destroy();
       engine.close(sid);
     }
   });

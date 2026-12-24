@@ -327,6 +327,15 @@ jobs:
           clang++ -std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
             test/ws-deflate-unit.cpp -lz -o /tmp/moro_pmd_asan
           /tmp/moro_pmd_asan
+      # With and without the instructions that are chosen while it runs.
+      - name: Response compressor unit tests (ASan/UBSan)
+        run: |
+          clang++ -std=c++20 -O1 -g -march=x86-64-v2 -fsanitize=address,undefined -fno-sanitize-recover=all \
+            test/compress-unit.cpp -lz -o /tmp/moro_cmp_asan
+          /tmp/moro_cmp_asan
+          clang++ -std=c++20 -O1 -g -march=x86-64-v2 -DMORO_COMPRESS_PLAIN_ONLY -fsanitize=address,undefined -fno-sanitize-recover=all \
+            test/compress-unit.cpp -lz -o /tmp/moro_cmp_plain_asan
+          /tmp/moro_cmp_plain_asan
 
   # The unit tests above cover the pure parsers; this job covers what they
   # can't: server.h's connection/timeout/framing state machine and binding.cpp,
@@ -395,7 +404,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        fuzzer: [http, httpdiff, ws, http2, http3, qpack, tls, pmd, uring]
+        fuzzer: [http, httpdiff, ws, http2, http3, qpack, tls, pmd, compress, uring]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install clang (+ OpenSSL/zlib headers for the tls/pmd harnesses)

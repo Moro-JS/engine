@@ -1283,6 +1283,68 @@ static void testBufferHandOver() {
 
 // ---------------------------------------------------------------------------
 
+// A short whole frame is taken in one step (WsParser::shortFrame), and byte by
+// byte it cannot be: every header there is, with payloads that are and are not
+// UTF-8, from every state a frame can find the parser in, has to end the same
+// way fed in one piece, in pieces of a few sizes and a byte at a time.
+static void testShortFrames() {
+  const std::string ahead[] = {"", clientFrame(WsOpcode::Text, "ab", /*fin=*/false),
+                               clientFrame(WsOpcode::Binary, "\xFF", /*fin=*/false)};
+  const std::string behind = clientFrame(WsOpcode::Text, "next") + clientFrame(WsOpcode::Ping, "?") +
+                             clientFrame(WsOpcode::Binary, std::string("\0\1", 2));
+  WsParser::Limits usual, small, deflate;
+  small.maxMessageSize = 60;
+  deflate.pmdNegotiated = true;
+  size_t whole = 0;
+  for (const WsParser::Limits& limits : {usual, small, deflate}) {
+    for (const std::string& first : ahead) {
+      for (int b0 = 0; b0 < 256; ++b0) {
+        for (int len7 : {0, 1, 2, 3, 7, 8, 9, 31, 60, 61, 124, 125, 126, 127}) {
+          const size_t n = len7 == 126 ? 126 : len7 == 127 ? 5 : size_t(len7);
+          std::string texts[4];
+          for (size_t i = 0; i < n; ++i) texts[0] += char('a' + i % 26);
+          for (size_t i = 0; i + 1 < n; i += 2) texts[1] += "\xC3\xA9";
+          if (n % 2) texts[1] += 'x';
+          texts[2] = texts[0];
+          if (n) texts[2][n / 2] = char(0xFF);  // never UTF-8
+          texts[3] = texts[0];
+          if (n) texts[3][n - 1] = char(0xC3);  // cut in the middle of a character
+          for (const std::string& payload : texts) {
+            for (int masked = 0; masked < 2; ++masked) {
+              std::string bytes = first;
+              bytes += char(b0);
+              bytes += char((masked ? 0x80 : 0) | len7);
+              if (len7 == 126) bytes += std::string("\0\176", 2);
+              if (len7 == 127) bytes += std::string("\0\0\0\0\0\0\0\5", 8);  // not the shortest form
+              if (masked) bytes.append(reinterpret_cast<const char*>(kKey), 4);
+              for (size_t i = 0; i < payload.size(); ++i) bytes += char(uint8_t(payload[i]) ^ (masked ? kKey[i & 3] : 0));
+              bytes += behind;
+              WsParser one(limits);
+              Events want;
+              const bool ok = feed(one, bytes, want, 1);
+              for (size_t chunk : {size_t(-1), size_t(5), size_t(6), size_t(7), size_t(64)}) {
+                WsParser p(limits);
+                Events got;
+                CHECK(feed(p, bytes, got, chunk) == ok);
+                CHECK(ok || p.failCode() == one.failCode());
+                CHECK(got.items.size() == want.items.size());
+                for (size_t i = 0; i < want.items.size(); ++i) {
+                  const Events::Item &a = got.items[i], &b = want.items[i];
+                  CHECK(a.isControl == b.isControl && a.op == b.op && a.payload == b.payload &&
+                        a.isBinary == b.isBinary && a.compressed == b.compressed);
+                }
+              }
+              whole += ok;
+            }
+          }
+        }
+      }
+    }
+  }
+  CHECK(whole > 500);
+  std::printf("ok  short frames in one step end as they do byte by byte (%zu good ones)\n", whole);
+}
+
 int main() {
   testSha1();
   testBase64();
@@ -1304,6 +1366,7 @@ int main() {
   testIncrementalUtf8();
   testDeclaredLengthReserve();
   testBufferHandOver();
+  testShortFrames();
   std::printf("\nall websocket unit tests passed (%d checks)\n", gChecks);
   return 0;
 }

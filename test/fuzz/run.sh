@@ -17,6 +17,7 @@
 #   sh test/fuzz/run.sh tls      # TLS transform (needs OpenSSL dev headers:
 #                                #   apt install libssl-dev / brew install openssl)
 #   sh test/fuzz/run.sh pmd      # permessage-deflate inflate path (needs zlib: -lz)
+#   sh test/fuzz/run.sh compress # response compressor, decoded by zlib (-lz)
 #   sh test/fuzz/run.sh uring    # io_uring ring mechanics vs the fake kernel
 #
 # FUZZ_MODE=merge minimizes the target's corpus in place instead of fuzzing:
@@ -114,6 +115,14 @@ if [ "$TARGET" = all ] || [ "$TARGET" = pmd ]; then
   run_target pmd fuzz_ws_deflate.cc "-lz"
   ran=1
 fi
+if [ "$TARGET" = all ] || [ "$TARGET" = compress ]; then
+  # The harness repeats an input up to sixteen times, so that it reaches past
+  # the size of a piece (64 KB) and the farthest distance.
+  COMPRESS_EXTRA="-lz"
+  case "$(uname -m)" in x86_64 | amd64) COMPRESS_EXTRA="-march=x86-64-v2 -lz" ;; esac
+  run_target compress fuzz_compress.cc "$COMPRESS_EXTRA" "-max_len=8192"
+  ran=1
+fi
 if [ "$TARGET" = all ] || [ "$TARGET" = uring ]; then
   # io_uring ring mechanics against the fake kernel (no Linux needed).
   run_target uring fuzz_uring_ring.cc
@@ -121,7 +130,7 @@ if [ "$TARGET" = all ] || [ "$TARGET" = uring ]; then
 fi
 
 if [ "$ran" = 0 ]; then
-  echo "unknown fuzz target: $TARGET (expected http|httpdiff|ws|http2|http3|qpack|tls|pmd|uring|all)" >&2
+  echo "unknown fuzz target: $TARGET (expected http|httpdiff|ws|http2|http3|qpack|tls|pmd|compress|uring|all)" >&2
   exit 2
 fi
 

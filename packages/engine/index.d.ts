@@ -63,7 +63,8 @@ export interface EngineCapabilities {
    *  gone (engine >= 1.4.0). */
   closeCallback: boolean;
   /** V8 fast API calls are installed on the hot entry points (respondPrepared,
-   *  respondPreparedEmpty, writeHeadPrepared, write, end, endWith, isAborted):
+   *  respondPreparedEmpty, writeHeadPrepared, write, end, endWith, isAborted,
+   *  wsSend):
    *  optimised callers invoke the engine directly, skipping the V8 callback
    *  machinery. Informational - behaviour is identical either way. See
    *  EngineProbeResult.fastApi for why it is off. */
@@ -77,6 +78,10 @@ export interface EngineCapabilities {
   wsAutoUpgrade: boolean;
   /** trimMemory() exists. */
   memoryTrim: boolean;
+  /** compress(), respondCompressed() and respondPreparedCompressed() work
+   *  (engine >= 1.4.1): response bodies in gzip and Brotli from the engine's
+   *  own compressor. False on a processor without the instructions it needs. */
+  compression: boolean;
   /** A connection between requests holds no parser and no request buffers:
    *  an idle keep-alive connection costs its socket and its bookkeeping. */
   restingConnections: boolean;
@@ -309,7 +314,10 @@ export interface ServeCallbacks {
    *  Frames the client sent in the SAME TCP segment as the handshake are
    *  delivered here immediately after onWsOpen — also synchronously within the
    *  upgradeToWebSocket() call — so a client that pipelines its first frame with
-   *  the Upgrade is never dropped. */
+   *  the Upgrade is never dropped.
+   *  Called once for each message, in order, however many arrive in one read;
+   *  after wsClose(), or once the socket is closed in any other way, for none
+   *  of those that arrived behind it. */
   onWsMessage?(wsId: number, data: string | ArrayBuffer, isBinary: boolean): void;
   /** WebSocket closed (code per RFC 6455 §7.4): the peer's Close code (1005
    *  when its Close carried none), 1006 when it went away without one, the
@@ -786,6 +794,32 @@ export function releaseTemplates(serverId: number): void;
 export function respondPrepared(reqId: number, tplId: number, body: BodyInit | null): void;
 /** respondPrepared() with no body (Content-Length: 0). */
 export function respondPreparedEmpty(reqId: number, tplId: number): void;
+/** The encodings of the calls below: 1 for gzip, 2 for br. */
+export type EncodingId = 1 | 2;
+/** respondPrepared() with the body compressed on the way out. The template's
+ *  headers have to name the encoding (Content-Encoding) and what the choice
+ *  depends on (Vary). Returns false, and sends nothing, when the body would not
+ *  have become smaller: answer with respondPrepared() then. Compresses on the
+ *  calling thread, for 1.5 to 3.5 us per KB. Feature-detect via
+ *  probe().capabilities.compression. */
+export function respondPreparedCompressed(
+  reqId: number,
+  tplId: number,
+  body: BodyInit,
+  encoding: EncodingId
+): boolean;
+/** respond() in the same way: `headersFlat` names the encoding, and a
+ *  Content-Length in it is replaced by that of what is sent. */
+export function respondCompressed(
+  reqId: number,
+  status: number,
+  headersFlat: string[] | null,
+  body: BodyInit,
+  encoding: EncodingId
+): boolean;
+/** The bytes that respondCompressed() would send, for a body that is kept or
+ *  sent in another way. Undefined for a value that is no body. */
+export function compress(body: BodyInit, encoding: EncodingId): ArrayBuffer | undefined;
 /** writeHead() with a prepared template (streaming follows with write()/end()). */
 export function writeHeadPrepared(reqId: number, tplId: number): void;
 /** Exactly end(reqId, chunk): a fixed-arity twin for call sites that always
@@ -915,6 +949,9 @@ declare const engine: {
   releaseTemplates: typeof releaseTemplates;
   respondPrepared: typeof respondPrepared;
   respondPreparedEmpty: typeof respondPreparedEmpty;
+  respondPreparedCompressed: typeof respondPreparedCompressed;
+  respondCompressed: typeof respondCompressed;
+  compress: typeof compress;
   writeHeadPrepared: typeof writeHeadPrepared;
   endWith: typeof endWith;
   upgradeToWebSocket: typeof upgradeToWebSocket;

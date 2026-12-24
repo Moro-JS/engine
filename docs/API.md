@@ -289,6 +289,13 @@ respondPreparedEmpty(reqId, tplId: number): void;     // Content-Length: 0
 writeHeadPrepared(reqId, tplId: number): void;        // then write()/end() as usual
 endWith(reqId, chunk: string | ArrayBuffer | Uint8Array | Buffer): void; // exactly end(reqId, chunk)
 
+// ---- compressed responses (capabilities.compression, 1.4.1; see "Compressed responses") ----
+// encoding: 1 = gzip, 2 = br. The headers name it; the engine adds nothing to them.
+// false: nothing was sent, the body would not have become smaller. Answer as usual then.
+respondCompressed(reqId, status: number, headersFlat: string[] | null, body, encoding: 1 | 2): boolean;
+respondPreparedCompressed(reqId, tplId: number, body, encoding: 1 | 2): boolean;
+compress(body, encoding: 1 | 2): ArrayBuffer | undefined; // the bytes alone
+
 // ---- diagnostics ----
 // On success: { ok: true, version, abi, platform, arch, capabilities }
 // On failure (no binary for this platform/ABI): { ok: false, abi, platform, arch, error }
@@ -302,6 +309,7 @@ endWith(reqId, chunk: string | ArrayBuffer | Uint8Array | Buffer): void; // exac
 //     tlsCrl: boolean,          // ssl.crl and ssl.maxVersion honoured
 //     staticRoutes: boolean,    // setStaticRoute() / clearStaticRoutes()
 //     responseTemplates: boolean, // prepareResponse() & co.
+//     compression: boolean,     // 1.4.1: respondCompressed() & co. work on this processor
 //     callbackScope: boolean,   // JS callbacks run in a Node callback scope: nextTicks + microtasks drain on return
 //     batchDispatch: boolean,   // onRequestBatch / getBatchBuffers() / getPath()
 //     wsAutoUpgrade: boolean,   // setWsAutoUpgrade() and the wsGet*() handshake accessors
@@ -415,8 +423,13 @@ selectTls(library: 'boringssl' | 'openssl' | 'auto', ssl?: ServeOptions['ssl']):
   still be answered. The loader enters them through a small function of its
   own, so a stack taken inside a handler shows one loader frame
   (`dispatchRequest`, `dispatchBatch` or `dispatchNotice`) below the
-  handler's own. `MORO_ENGINE_DISPATCH=scope` makes the engine call them
-  directly instead (diagnostics).
+  handler's own. `onWsClose` has one as well (`dispatchClose`), and
+  `onWsMessage` where several messages came in one read
+  (`dispatchMessages`, see "WebSocket"). `MORO_ENGINE_DISPATCH=scope` makes
+  the engine call them directly instead (diagnostics).
+- **Strings are sent as UTF-8**, encoded as `Buffer.from(string)` does it: half
+  of a surrogate pair, which `slice()` leaves of an emoji it cuts in two, is
+  U+FFFD (on Node.js 20 and 22 from 1.4.1 on).
 - **Content-Length** is added automatically by `respond()`/`end()`;
   streaming responses without an explicit `content-length` header use
   chunked transfer encoding automatically. The engine owns response framing:
@@ -686,6 +699,21 @@ that was still sending therefore receives the Close and its status code
 instead of a connection reset. Nothing that arrives after the Close is
 delivered. A TLS connection ends the same way (1.2.4): its `close_notify`
 goes out behind the Close frame and ahead of the FIN.
+
+**Several messages in one read.** `onWsMessage` is called once for each
+message, in the order they were sent. When a client sends faster than the
+server reads, several arrive in one read; the engine then enters JavaScript
+once for all of them (1.4.1; 64 at the most, each of 4 KiB or less) and the
+loader makes the calls: an entry for each was most of what a short message cost.
+Nothing else about them differs from messages that arrive one by
+one: a `Ping` or `Close` between two of them is answered between the replies
+to them; one that throws is logged and the next is delivered; once the socket
+is closed - by `wsClose()` in a handler, by `close()`, by a frame that breaks
+the protocol - nothing more of it is; and what the handlers queue
+(`process.nextTick`, promises) runs when the read is through, as it always
+has. The replies to the messages of one read leave in one write, and over TLS
+the short ones share a record. `MORO_ENGINE_BATCH=0` goes back to one entry
+for each message (diagnostics).
 
 **Delivery guarantee (re-entrant open).** `upgradeToWebSocket()` invokes
 `onWsOpen` **synchronously and re-entrantly**: the callback has already run by
@@ -1266,8 +1294,8 @@ capability flag is declared in `Probe()` (`setCap`) and in
 ## Fast API calls (capabilities.fastCalls)
 
 The hot entry points — `respondPrepared`, `respondPreparedEmpty`,
-`writeHeadPrepared`, `write`, `end`, `endWith`, `isAborted` — are registered
-with a V8 fast-call target (`src/fast_api.h`): an optimised JS caller
+`writeHeadPrepared`, `write`, `end`, `endWith`, `isAborted`, `wsSend` — are
+registered with a V8 fast-call target (`src/fast_api.h`): an optimised JS caller
 (Maglev/TurboFan) invokes the engine's C++ directly, with no
 `FunctionCallbackInfo`, no HandleScope and no argument boxing, whenever the
 arguments already have the declared machine types (Smi ids, a sequential
@@ -1282,6 +1310,76 @@ the binary was compiled against (`probe().fastApi`); the plain callbacks are
 always there. `MORO_ENGINE_FASTCALL=0` disables installation (diagnostics);
 `MORO_ENGINE_FASTCALL_STATS=1` exposes per-function fast/slow hit counters in
 `probe().fastCallStats`.
+
+## Compressed responses
+
+(1.4.1, `capabilities.compression`.) `respondCompressed()` and
+`respondPreparedCompressed()` are `respond()` and `respondPrepared()` with the
+body compressed on the way out, in gzip (RFC 1952) or Brotli (RFC 7932), by a
+compressor the engine has of its own (`src/compress.h`). It is made for what an
+API sends: a body of some kilobytes that is whole in memory. JSON takes it about
+a fifth of the time that zlib and the Brotli library take to make it as short,
+text and program code about half.
+
+```js
+const GZIP = 1, BROTLI = 2;
+const json = JSON.stringify(rows);
+const accepted = engine.getHeader(reqId, 'accept-encoding') ?? '';
+const headers = ['Content-Type', 'application/json; charset=utf-8', 'Vary', 'Accept-Encoding'];
+if (!(takesBrotli(accepted) &&   // yours: RFC 9110 12.5.3
+      engine.respondCompressed(reqId, 200, [...headers, 'Content-Encoding', 'br'], json, BROTLI))) {
+  engine.respond(reqId, 200, headers, json);
+}
+```
+
+- **The choice is the caller's**, and so are the headers. The engine does not
+  look at `Accept-Encoding`, adds neither `Content-Encoding` nor `Vary`, and
+  sends what it is told to. `Content-Length` is that of the compressed body,
+  whatever the headers say. A response to `HEAD` has the length and no body, as
+  with `respond()`.
+- **`false` means that nothing was sent**: the body would not have become
+  smaller (it is short, or compressed already), the encoding is not 1 or 2, the
+  request is gone, or there was no memory. The request is as it was, so answer
+  it with `respond()`. After `true` it has been answered.
+- **There is no level.** JSON comes out about as long as from zlib at level 4 or
+  5 and from the Brotli library at quality 3 or 4 (the table below); HTML, text
+  and code as from both at 3, give or take three percent. Brotli is some 4%
+  shorter than gzip for JSON and takes a sixth more time. Whoever wants the last
+  few percent of a file that is sent often compresses it once, ahead of time,
+  with a library that searches longer.
+- **It runs on the calling thread**, for 1.5 to 2 us per KB of JSON and up to 3.5
+  of text. A body of 64 KB takes one to two tenths of a millisecond, one of a
+  megabyte 1.5 to 3.5 ms, during which the thread does nothing else: give large
+  bodies to `node:zlib`, whose asynchronous calls use other threads. MoroJS draws
+  that line at 64 KB.
+- **Nothing is remembered between two bodies.** The length of a response never
+  depends on what was sent to somebody else. What one body says about itself is
+  another matter: a response that has a secret in it and, beside it, text the
+  client chose tells the length of the two together (the BREACH attack). That
+  is so with every compressor; leave such responses uncompressed.
+- The same body gives the same bytes on the same processor. They are not the
+  same from one release or processor to the next, so do not compare them; an
+  `ETag` that has to survive that is made from the body before it.
+- The first call takes 0.4 MB for the thread, and 1.3 MB once a body is larger
+  than 16 KB; `trimMemory()` gives it back. `false` from
+  `capabilities.compression` means an x64 processor from before 2009 (it needs
+  SSE4.2) or a 32-bit build: the calls are there and return `false`.
+
+`compress(body, encoding)` returns the bytes instead of sending them, for a
+body that is kept, or sent in another way. It gives a result also when that is
+longer than the body, and `undefined` for a value that is no body.
+
+Three hundred different JSON arrays of 6.7 KB on average, on an M2 Ultra, called
+from JS (`compress()` here, `gzipSync()` and `brotliCompressSync()` for the
+others):
+
+| gzip | bytes | time | | Brotli | bytes | time |
+| --- | --- | --- | --- | --- | --- | --- |
+| the engine | 1,424 | 11 us | | the engine | 1,372 | 13 us |
+| zlib, level 1 | 1,598 | 33 us | | quality 1 | 1,679 | 25 us |
+| level 4 | 1,485 | 53 us | | quality 3 | 1,407 | 42 us |
+| level 5 | 1,407 | 57 us | | quality 4 | 1,376 | 59 us |
+| level 6 | 1,391 | 64 us | | quality 5 | 1,281 | 80 us |
 
 ## Batched pipelined dispatch (capabilities.batchDispatch)
 
@@ -1338,7 +1436,8 @@ never earlier). Requests that
 are not pipelined arrive as batches of one. `onRequest` alone (no
 `onRequestBatch`) keeps the one-call-per-request delivery. Byte parity with
 sequential dispatch is proven by `test/batch-dispatch.test.mjs`.
-`MORO_ENGINE_BATCH=0` turns the capability off (diagnostics).
+`MORO_ENGINE_BATCH=0` turns the capability off (diagnostics), and with it the
+hand-over of several WebSocket messages at once (see "WebSocket").
 
 ## I/O transports
 

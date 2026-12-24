@@ -81,6 +81,16 @@ library [ngtcp2](https://github.com/ngtcp2/ngtcp2) as well;
 and what it takes in production:
 [docs/API.md](https://github.com/Moro-JS/engine/blob/main/docs/API.md#http3).
 
+## Compressed responses
+
+`respondCompressed()` and `respondPreparedCompressed()` send a body in gzip or
+Brotli, made by a compressor of the engine's own for bodies of a few kilobytes
+(from 1.4.1). A JSON body takes it about a fifth of the time that `node:zlib`
+takes to make it as short. MoroJS uses it for responses that ask for a fast
+compression level. `engine.probe().capabilities.compression` says whether it can
+be used:
+[docs/API.md](https://github.com/Moro-JS/engine/blob/main/docs/API.md#compressed-responses).
+
 ## Supported platforms
 
 | Package                          | os     | cpu     | libc  |

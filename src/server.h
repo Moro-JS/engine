@@ -226,7 +226,7 @@ inline FlatReqMap& globalRequests() { return threadState().requests; }
 
 // WebSocket connections get their own id space + registry (a wsId outlives the reqId that created it). Same per-thread ownership rules as globalRequests().
 inline uint32_t& globalWsCounter() { return threadState().wsCounter; }
-inline std::unordered_map<uint32_t, Connection*>& globalWebSockets() { return threadState().webSockets; }
+inline FlatReqMap& globalWebSockets() { return threadState().webSockets; }
 
 // Per-connection state.
 // Which I/O transport a Server runs (decided once per process, see
@@ -600,8 +600,14 @@ struct ServerCallbacks {
   void (*onWritable)(void* user, uint32_t reqId) = nullptr;
   // WebSocket lifecycle (RFC 6455). data lives only for the call.
   void (*onWsOpen)(void* user, Connection* c, const std::string& path) = nullptr;
+  // `keep`: take the message, and hand it over with those that follow it when
+  // onWsFlush is called. Only with onWsFlush set (Server::feedWebSocketFrames
+  // decides which messages are kept, and when they are due).
   void (*onWsMessage)(void* user, Connection* c, const char* data, size_t len,
-                      bool isBinary) = nullptr;
+                      bool isBinary, bool keep) = nullptr;
+  // The messages kept so far, all of `c` and at most Server::kWsKeep, are due.
+  // Optional: without it every message is handed over by itself.
+  void (*onWsFlush)(void* user, Connection* c) = nullptr;
   // A binary message handed over as the string that holds it: the callee
   // takes the string (swaps or moves it out) instead of copying its bytes.
   // Optional; used for a large message the engine had to buffer anyway, and
@@ -1617,9 +1623,7 @@ class Server {
   }
 
   static Connection* lookupWs(uint32_t wsId) {
-    auto& map = globalWebSockets();
-    auto it = map.find(wsId);
-    return it == map.end() ? nullptr : it->second;
+    return globalWebSockets().find(wsId);
   }
 
   // Upgrade the request's connection to a WebSocket (RFC 6455 §4.2.2). Returns the new wsId, or 0 if the request is not a valid upgrade.
@@ -1759,8 +1763,7 @@ class Server {
 #if defined(MORO_ENGINE_TEST_FAULTS)
       if (testIdPeriod() != 0 && c->wsId >= testIdPeriod()) c->wsId = globalWsCounter() = 0;
 #endif
-    } while (c->wsId == 0 || wsMap.count(c->wsId));
-    wsMap[c->wsId] = c;
+    } while (!wsMap.insertNew(c->wsId, c));
     // This request's reqId is done; the connection is now a WebSocket. The
     // id is zeroed as well: the per-request bookkeeping that runs on a
     // terminal frame (finishResponse, completeCorkedResponse) erases
@@ -2088,6 +2091,11 @@ class Server {
   // records into the cork buffer to write them. So nothing waits past the
   // batch that produced it, and a plaintext connection's flush never looks.
   //
+  // Two batches can be in progress at once: a handler of one connection
+  // answers the handshake of another that had frames behind it, and those are
+  // delivered there and then. The first to gather keeps the buffers; the
+  // replies of the other are encrypted one by one into its cork buffer.
+  //
   // `conn` alone does not say whose the content is: a batch that ends on a
   // closing connection is not flushed, and the address may be given to a
   // later connection. The session carries the ticket it was given when it
@@ -2102,11 +2110,12 @@ class Server {
   };
 
   // Whether more replies are due in the batch in progress on `c`: requests
-  // staged behind the one being answered, or input behind the WebSocket
-  // frame being delivered. A reply without company is encrypted where it is,
-  // as it always was; gathering it would only add a copy.
+  // staged behind the one being answered, input behind the WebSocket frame
+  // being delivered, or several messages that are with the application
+  // together. A reply without company is encrypted where it is, as it always
+  // was; gathering it would only add a copy.
   bool tlsCompany(const Connection* c) const {
-    if (c->isWebSocket) return c->wsParser != nullptr && c->wsParser->moreInRead();
+    if (c->isWebSocket) return c == wsHanding_ || (c->wsParser != nullptr && c->wsParser->moreInRead());
     return c->stagedCount != 0 || c->aheadComplete;
   }
 
@@ -2135,7 +2144,10 @@ class Server {
     TlsGather& g = tlsGather_;
     const size_t n = head.size() + body.size();
     const bool mine = tlsGathering(c);
-    if (n > kTlsGatherMax || (!mine && (!c->rq->corkBuf.empty() || !c->tls->writable()))) {
+    // (What a closing connection held is dropped when it closes, so that a
+    // `conn` which is not `c` is a connection in the middle of its batch.)
+    const bool taken = !mine && g.conn != nullptr && g.conn != c;
+    if (n > kTlsGatherMax || (!mine && (taken || !c->rq->corkBuf.empty() || !c->tls->writable()))) {
       if (mine) {
         tlsUngather(c);
         if (c->closing) return;
@@ -2434,11 +2446,19 @@ class Server {
   // uses it: the 64-bit length form cannot occur and is not compiled in.
   static MORO_ALWAYS_INLINE void encodeShortFrame(std::string& out, WsOpcode opcode,
                                                   std::string_view payload, bool rsv1) {
-    out += char(uint8_t(0x80) | uint8_t(rsv1 ? 0x40 : 0x00) | uint8_t(opcode));
     const size_t n = payload.size();
     if (n <= 125) {
-      out += char(uint8_t(n));
-    } else {
+      // In one piece: three calls into the string's code cost a short
+      // message more than everything else its frame takes.
+      char frame[2 + 125];
+      frame[0] = char(uint8_t(0x80) | uint8_t(rsv1 ? 0x40 : 0x00) | uint8_t(opcode));
+      frame[1] = char(uint8_t(n));
+      if (n) std::memcpy(frame + 2, payload.data(), n);
+      out.append(frame, 2 + n);
+      return;
+    }
+    out += char(uint8_t(0x80) | uint8_t(rsv1 ? 0x40 : 0x00) | uint8_t(opcode));
+    {
       out += char(126);
       out += char(uint8_t(n >> 8));
       out += char(uint8_t(n));
@@ -5843,7 +5863,25 @@ class Server {
   // The frames of one read, each delivered through the callbacks. Called
   // from feedWebSocket, or from the binding's onWsRead (see ServerCallbacks),
   // which is why it is public.
+  //
+  // Messages handed over together. Entering JavaScript for a message costs
+  // more than all else that is done for a short one, so the short messages of
+  // a read are kept (onWsMessage's `keep`) and handed over in one call
+  // (onWsFlush). Nobody can tell: what is kept is due before anything else of
+  // the read happens that the application or the peer could notice - a Pong,
+  // a Close, a message that is not kept, the failure of the connection - and
+  // when the read is through, so every callback and every byte written comes
+  // in the order it would have come in one by one. The callee calls the
+  // application once for each and stops where the connection is closed
+  // (which it learns from onWsClose), as the check below does for one that is
+  // delivered by itself. A message with nothing behind it in the read is
+  // delivered where it is.
  public:
+  // At most so many messages are kept, none of them longer than this: for a
+  // longer one the call is no part of the cost worth saving, and what is kept
+  // is memory that nothing can release before its turn has come.
+  static constexpr uint32_t kWsKeep = 64;
+  static constexpr size_t kWsKeepBytes = 4096;
   void feedWebSocketFrames(Connection* c, char* data, size_t len) {
     if (c->wsClosing || !c->wsParser) return;
     // Corked for the whole read: every reply this buffer provokes - the echo
@@ -5863,6 +5901,24 @@ class Server {
     }
     // Set when an inbound message fails inflate/UTF-8 (RFC 7692/6455): the parser itself succeeds, so surface the close code out-of-band.
     uint16_t pmdFail = 0;
+    uint32_t kept = 0;
+    const auto handOver = [&] {
+      if (kept == 0) return;
+      const Connection* const outer = wsHanding_;  // a handler may bring about the read of another socket
+      if (kept > 1) wsHanding_ = c;
+      kept = 0;
+      cb_.onWsFlush(cb_.user, c);
+      wsHanding_ = outer;
+    };
+    const auto deliver = [&](const char* message, size_t n, bool isBinary) {
+      const bool keep = cb_.onWsFlush != nullptr && n <= kWsKeepBytes && (kept != 0 || c->wsParser->moreInRead());
+      if (!keep && kept != 0) {
+        handOver();
+        if (c->wsClosing || c->closing) return;  // by a handler: this one is not delivered (see below)
+      }
+      cb_.onWsMessage(cb_.user, c, message, n, isBinary, keep);
+      if (keep && ++kept == kWsKeep) handOver();
+    };
     bool ok = c->wsParser->consume(
         reinterpret_cast<uint8_t*>(data), len,
         [&](std::string_view payload, bool isBinary, bool compressed) {
@@ -5896,14 +5952,13 @@ class Server {
                 return;
               }
             }
-            if (cb_.onWsMessage)
-              cb_.onWsMessage(cb_.user, c, inflated.data(), inflated.size(), isBinary);
+            if (cb_.onWsMessage) deliver(inflated.data(), inflated.size(), isBinary);
             return;
           }
-          if (cb_.onWsMessage)
-            cb_.onWsMessage(cb_.user, c, payload.data(), payload.size(), isBinary);
+          if (cb_.onWsMessage) deliver(payload.data(), payload.size(), isBinary);
         },
         [&](WsOpcode op, std::string_view payload) {
+          if (op != WsOpcode::Pong) handOver();
           switch (op) {
             case WsOpcode::Ping: {
               if (c->wsClosing) break;
@@ -5948,10 +6003,12 @@ class Server {
               message.capacity() - message.size() > message.size() / 8) {
             return false;
           }
+          handOver();
           if (c->wsClosing || c->closing || pmdFail) return true;  // not delivered (see above)
           cb_.onWsBinaryOwned(cb_.user, c, message);
           return true;
         });
+    handOver();
     if (!ok) {
       // Protocol failure: fail the connection WITH a Close frame first (§7.1.7 SHOULD) carrying the parser's failure code - 1009 for an oversized message, 1007 for invalid UTF-8, 1002 otherwise. wsClose sets wsClosing, fires onWsClose once, erases the ws registry entry, and terminal-writes the Close frame - the flush-then-close machinery (finishResponse -> !reqKeepAlive -> closeAfterResponse) ends the TCP connection once it drains. The parser's failed latch plus the wsClosing early-return above stop any already-buffered bytes from being re-fed. If wsClosing was already set (violation raced a close handshake in flight) this is a no-op and the pending terminal write finishes the job.
       wsClose(c, c->wsParser->failCode(), "", 0);
@@ -6463,6 +6520,7 @@ class Server {
       }
     }
     c->closing = true;
+    if (tlsGather_.conn == c) tlsGatherDrop();
     if (c->held != 0) release(c);
     if (c->rq) {
       c->rq->jsLent.reset();  // a lent body ends with the connection, whatever state the request was in
@@ -10293,6 +10351,9 @@ class Server {
   // call returns). Capacity over kCipherScratchKeep is released after use.
   std::string deflateScratch_;
   TlsGather tlsGather_;        // the small TLS replies of the batch in progress (tlsCork)
+  // The WebSocket of which several messages are with the application right now
+  // (feedWebSocketFrames): only for tlsCompany().
+  const Connection* wsHanding_ = nullptr;
   uint32_t tlsGatherSeq_ = 0;  // the last ticket given out
   std::vector<std::string> bodyPool_;  // empty strings with capacity; see HttpParser::bodyPool
   std::vector<ReqState*> rqPool_;      // request states of connections at rest; see wake/rest

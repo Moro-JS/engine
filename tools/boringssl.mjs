@@ -35,7 +35,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync, appendFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync, appendFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import os from 'node:os';
@@ -296,8 +296,11 @@ export function ensureBoringSsl({ arch, cxx = null, lto = false, pgo = '', pgoDi
     // -Werror, hence the same three -Wno- as the engine's own profile build).
     const extra = [];
     if (lto) extra.push('-flto');
-    if (pgo === 'generate') extra.push(`-fprofile-generate=${pgoDir}`);
-    if (pgo === 'use') extra.push(`-fprofile-use=${pgoProfile}`, '-Wno-profile-instr-out-of-date', '-Wno-profile-instr-unprofiled', '-Wno-backend-plugin');
+    // (These flags are pasted into a command line: a path with a space in it
+    // has to be quoted.)
+    const quoted = path => (/\s/.test(path) ? `"${path}"` : path);
+    if (pgo === 'generate') extra.push(`-fprofile-generate=${quoted(pgoDir)}`);
+    if (pgo === 'use') extra.push(`-fprofile-use=${quoted(pgoProfile)}`, '-Wno-profile-instr-out-of-date', '-Wno-profile-instr-unprofiled', '-Wno-backend-plugin');
     // GCC only: its -Wstringop-overflow is computed after vectorisation, and
     // where the vectoriser widens a short byte loop it reports the vector
     // store as an overflow of the buffer the scalar loop stays inside
@@ -403,6 +406,13 @@ export function prelinkBoringSsl({ arch, cxx, profile }) {
   return { ...plain, libs: [archive] };
 }
 
+// Whether a file is LLVM bitcode, by its first four bytes: as it is, or in the
+// wrapper Apple's tools put around it.
+function isBitcode(file) {
+  const head = readFileSync(file).subarray(0, 4).toString('hex');
+  return head === '4243c0de' || head === 'dec0170b';
+}
+
 /** Static libraries of LTO bitcode made into one of native code (see above). */
 export function prelink({ arch, cxx, libs, archive, what }) {
   if (existsSync(archive)) return;
@@ -418,6 +428,20 @@ export function prelink({ arch, cxx, libs, archive, what }) {
   }
   console.log(`  ${what} -> ${archive}`);
   execFileSync(cxx, args, { stdio: 'inherit' });
+  // Apple's ld -r generates code only where some of what it is given is native
+  // already, as BoringSSL's assembly is; from bitcode alone (ngtcp2 is all C)
+  // it makes one file of bitcode. Left as that, the library would be optimised
+  // in the engine's link after all, and bring its profile there, where a second
+  // one is an error ("linking module flags 'ProfileSummary': IDs have
+  // conflicting values": every macOS binary of 1.4.0 was published without a
+  // profile for it).
+  if (isBitcode(object)) {
+    const bitcode = `${archive}.bc`;
+    renameSync(object, bitcode);
+    execFileSync(cxx, ['-target', `${arch === 'arm64' ? 'arm64' : 'x86_64'}-apple-macos12`, '-x', 'ir', '-c', '-O3', '-o', object, bitcode], { stdio: 'inherit' });
+    rmSync(bitcode);
+    if (isBitcode(object)) throw new Error(`${what}: still LLVM bitcode after compiling it`);
+  }
   // An archive again, so that what applies to archives applies to it
   // (-Wl,--exclude-libs,ALL keeps its symbols out of the dynamic table).
   execFileSync(llvmTool(cxx, 'llvm-ar'), ['rcs', archive, object], { stdio: 'inherit' });

@@ -60,6 +60,19 @@ inline void latin1ToUtf8(const uint8_t* p, size_t n, std::string& out) {
   }
 }
 
+// Halves of surrogate pairs that were encoded by themselves, each in three
+// bytes that are not UTF-8 (ED A0..BF xx, RFC 3629 §3), become U+FFFD, which
+// takes three bytes as well. The rest of `p` has to be UTF-8.
+inline void replaceSurrogates(char* p, size_t n) {
+  char* const end = p + n;
+  while (end - p >= 3) {
+    p = static_cast<char*>(std::memchr(p, 0xED, static_cast<size_t>(end - p) - 2));
+    if (p == nullptr) return;
+    if (static_cast<uint8_t>(p[1]) >= 0xA0) std::memcpy(p, "\xEF\xBF\xBD", 3);
+    p += 3;
+  }
+}
+
 // UTF-16 (a two-byte V8 string's code units) -> UTF-8, byte for byte what
 // String::Utf8Value writes: a surrogate pair is one four-byte sequence and a
 // surrogate without its other half is U+FFFD. Output replaces `out`.

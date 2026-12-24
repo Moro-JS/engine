@@ -239,6 +239,42 @@ int main() {
     CHECK(out == refUtf16ToUtf8(v));
   }
 
+  // Halves of surrogate pairs written by themselves, as an older V8's
+  // Utf8Value has them: made into what the encoder above writes, and nothing
+  // else touched (Hangul begins with the same byte).
+  const auto withHalves = [](const std::vector<uint16_t>& v) {
+    std::string s;
+    for (size_t i = 0; i < v.size(); ++i) {
+      const bool isPair = (v[i] & 0xFC00) == 0xD800 && i + 1 < v.size() && (v[i + 1] & 0xFC00) == 0xDC00;
+      if (!isPair && (v[i] & 0xF800) == 0xD800) {
+        s += static_cast<char>(0xED);
+        s += static_cast<char>(0x80 | ((v[i] >> 6) & 0x3F));
+        s += static_cast<char>(0x80 | (v[i] & 0x3F));
+      } else {
+        s += refUtf16ToUtf8(std::vector<uint16_t>(v.begin() + static_cast<long>(i), v.begin() + static_cast<long>(i) + (isPair ? 2 : 1)));
+        i += isPair;
+      }
+    }
+    return s;
+  };
+  const auto replaced = [&](const std::vector<uint16_t>& v) {
+    std::string s = withHalves(v);
+    moro::text::replaceSurrogates(s.data(), s.size());
+    return s == refUtf16ToUtf8(v);
+  };
+  CHECK(replaced({}));
+  for (uint32_t u = 0; u < 0x10000; ++u) {
+    const uint16_t c = static_cast<uint16_t>(u);
+    CHECK(replaced({c}));
+    CHECK(replaced({'a', c, 'b'}));
+    CHECK(replaced({0xD55C, c, 0xD83D}));
+  }
+  for (int iter = 0; iter < 20000; ++iter) {
+    std::vector<uint16_t> v(nextByte() % 60);
+    for (uint16_t& c : v) c = static_cast<uint16_t>((nextByte() & 3 ? 0xD0 | (nextByte() & 15) : nextByte()) << 8 | nextByte());
+    CHECK(replaced(v));
+  }
+
   // A second encode replaces, never appends.
   {
     std::vector<uint16_t> a16{'x', 0x20AC, 'y'}, b16{'z'};

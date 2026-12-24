@@ -1122,6 +1122,30 @@ describe('@morojs/engine RFC 6455 WebSocket conformance', { skip }, () => {
       }
     });
 
+    // §5.6, §8.1: a client has to fail the connection for text that is not
+    // UTF-8, and half of a surrogate pair - what slice() leaves of an emoji it
+    // cut in two - has no UTF-8. (Up to 1.4.0 it was sent on Node 20 and 22.)
+    it('text cut in the middle of a surrogate pair is sent as Buffer.from() has it, in messages and in a Close', T, async () => {
+      const cut = 'left \ud83c, right \udf89, 가격, 🎉, end \ud83c';
+      const client = await closeWith((wsId) => {
+        engine.wsSend(wsId, cut, false);
+        engine.wsSend(wsId, cut.repeat(300), false);
+        engine.wsClose(wsId, 1000, cut);
+      });
+      try {
+        for (const expected of [cut, cut.repeat(300)]) {
+          const f = await client.nextFrame();
+          assert.equal(f.opcode, OP.TEXT);
+          assert.ok(f.payload.equals(Buffer.from(expected)), `a message of ${expected.length} characters`);
+        }
+        const f = await client.nextFrame();
+        assert.equal(f.opcode, OP.CLOSE);
+        assert.ok(f.payload.subarray(2).equals(Buffer.from(cut)));
+      } finally {
+        client.destroy();
+      }
+    });
+
     // §7.4.1 / §7.4.2: 1005, 1006 and 1015 "MUST NOT be set as a status code
     // in a Close control frame by an endpoint"; 0-999 are not used; nothing is
     // defined from 5000 up. The frame that goes out is legal whatever
