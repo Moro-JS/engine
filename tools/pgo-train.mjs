@@ -973,7 +973,17 @@ async function main(args) {
       // PATH above (no npm needed: a training node may be a bare binary).
       console.log('training [suites]: the node --test suites against the instrumented binary ...');
       const script = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).scripts['test:suites'];
+      delete env.GITHUB_ACTIONS; // (no annotations: see below)
       r = spawnSync(script, { cwd: root, stdio: 'inherit', env, shell: true });
+      // A test that failed has trained all the same. An instrumented build is
+      // several times slower, on a slow machine more than that, and a test that
+      // goes by the clock may miss its time. What the tests say of the engine
+      // counts on the finished binaries, against which ci.yml's pgo-* jobs and
+      // release.yml run them again.
+      if (r.status === 1) {
+        console.log(`${process.env.GITHUB_ACTIONS ? '::warning title=Tests failed while training::' : ''}training [suites]: tests failed on the instrumented build (see above); it has trained, and its profile is used`);
+        continue;
+      }
     } else {
       if (group.transport) {
         env.MORO_ENGINE_TRANSPORT = group.transport;

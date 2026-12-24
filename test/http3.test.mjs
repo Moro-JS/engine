@@ -1238,8 +1238,9 @@ describe('HTTP/3', { skip: available ? false : 'this binary has no HTTP/3' }, ()
           // is two. The connections that take it past that are closed.
           const uploads = await Promise.all(Array.from({ length: 8 }, () => connect()));
           for (const c of uploads) c.begin({ method: 'POST', headers: { 'content-length': '1000000' }, body: Buffer.alloc(900000), end: false });
-          await waitFor(() => budget().shed + budget().evicted > before.shed + before.evicted, { timeout: 12000 });
-          await waitFor(() => uploads.filter(c => c.closedWith).length >= 5, { timeout: 12000 });
+          const timeout = 0.4 * T.timeout;
+          await waitFor(() => budget().shed + budget().evicted > before.shed + before.evicted, { timeout });
+          await waitFor(() => uploads.filter(c => c.closedWith).length >= 5, { timeout });
           for (const c of uploads) if (c.closedWith) assert.deepEqual([c.closedWith.app, c.closedWith.code], [true, H3.EXCESSIVE_LOAD]);
           await waitFor(() => budget().held <= budget().limit * 1.5, { timeout: 5000 });
           // Everybody else is served.
