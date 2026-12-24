@@ -1061,12 +1061,18 @@ describe('a process that ends, and the switches', () => {
     it(name, T, async () => {
       const s = subject(SERVER(`
         if (path === '/turns') return void engine.respond(reqId, 200, null, JSON.stringify(engine.probe().turns ?? {}));
+        if (path === '/busy') spin(10);
         engine.respond(reqId, 200, null, path);
       `), env);
       try {
         await waitFor(() => s.lines.length > 0, 'the server is up');
         const clients = await connectAll(48, s.lines[0].port);
+        const busy = await connect(s.lines[0].port);
         for (let r = 1; r <= 40; r++) {
+          // The server is another process: left alone it may be quick enough to
+          // answer each request as it comes, and never have two of them waiting.
+          busy.socket.write(get('/busy'));
+          await delay(2);
           together(clients, (i) => get(`/${i}/${r}`));
           await waitFor(() => clients.every((c) => c.responses.length === r), `round ${r} is answered`);
         }
