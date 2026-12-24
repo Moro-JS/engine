@@ -1,0 +1,36 @@
+name: retry
+
+# Runs the jobs again that never got a machine.
+#
+# GitHub cancels a job for which it has found no machine within fifteen
+# minutes, and the run ends there: a release waits for somebody to press
+# "Re-run failed jobs", now and then nine times over. It is the Macs with Apple
+# silicon that run out, of which a release needs one. This does the pressing:
+# only when a missing machine is all that is wrong with a run, never when a
+# job failed or a person cancelled it (tools/rerun-unstarted.mjs decides).
+on:
+  workflow_run:
+    workflows: [ci, release, boringssl-roll, ngtcp2-roll]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  unstarted:
+    # A run in which GitHub cancelled a job is called failed or cancelled.
+    if: github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write # to start the jobs again
+      checks: read # to see why GitHub ended them
+      contents: read
+    steps:
+      # The default branch: nothing of the run that is looked at is checked
+      # out or executed, and all that is taken from it is its number.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Run the jobs again that never got a machine
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.event.workflow_run.id }}
+        run: node tools/rerun-unstarted.mjs "$RUN"

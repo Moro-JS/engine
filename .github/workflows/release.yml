@@ -110,42 +110,39 @@ jobs:
   # Two binaries per ABI: BoringSSL and ngtcp2 inside (tools/boringssl.mjs,
   # tools/ngtcp2.mjs, both pinned), and linked to node's OpenSSL.
 
-  # macOS runners are the scarcest GitHub has: a job that waits too long for
-  # one is cancelled, and the release with it. So there is one job for each
-  # architecture and none behind them: it builds, and on the same runner loads
-  # what it built under every Node line and, on arm64, runs every suite. (Both
-  # architectures in one job would take twice as long as any other platform.)
-  # macos-26 is what macos-latest stands for at the end of 2026. By its number,
-  # so that a release does not move to another macOS by itself.
+  # Of Macs with Apple silicon GitHub has too few: a job that finds none within
+  # fifteen minutes is cancelled, and the release stops. (retry.yml starts it
+  # again, by itself, until there is one.) So a release needs one, for what
+  # runs on no other, and Intel Macs, of which there are enough, do the rest.
+  # Each job builds, and on the same runner loads what it built under every
+  # Node line and runs every suite on it.
+  # By their numbers, so that a release does not move to another macOS by itself.
   darwin:
     needs: [ref-check]
     strategy:
       fail-fast: false
       matrix:
-        arch: [arm64, x64]
-    # Node 25/26's V8 headers use braced-init template args (P2308) that need
-    # clang 18+; the runner's Apple clang is older, so build with Homebrew LLVM.
-    runs-on: macos-26
-    timeout-minutes: 90
-    env:
-      # darwin-x64 ships cross-built from these arm64 runners, and is trained
-      # and loaded under Rosetta 2, which they carry (Intel runners are
-      # retiring).
-      AS_ARCH: ${{ matrix.arch == 'x64' && 'arch -x86_64' || '' }}
+        include:
+          - arch: arm64
+            runner: macos-26
+          - arch: x64
+            runner: macos-26-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Use Homebrew LLVM (clang 18+ for Node 25/26 V8 headers)
+      - name: Use Homebrew LLVM
         run: |
-          brew list llvm >/dev/null 2>&1 || brew install llvm
-          command -v cmake >/dev/null || brew install cmake
-          echo "CXX=$(brew --prefix llvm)/bin/clang++" >> "$GITHUB_ENV"
+          CXX=$(sh tools/mac-toolchain.sh)
+          echo "CXX=$CXX" >> "$GITHUB_ENV"
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 24
-      # PGO cycle (lenient: a binary whose profile fails is built without one).
-      # Each ABI is trained under a Node.js of that ABI (tools/pgo.mjs fetches
-      # the pinned ones).
-      - run: node tools/pgo.mjs --all --arch ${{ matrix.arch }}
+      # PGO cycle (lenient: a binary whose profile fails is built without one;
+      # ci.yml's pgo-macos job runs the cycle strictly on every commit). Each
+      # ABI is trained under a Node.js of that ABI (tools/pgo.mjs fetches the
+      # pinned ones).
+      - run: node tools/pgo.mjs --all
       # SHA-256 manifest of the exact bytes we ship; the publish job concatenates
       # every flavor's manifest, re-verifies it against the collected binaries,
       # and attaches SHA256SUMS to the GitHub Release.
@@ -165,58 +162,52 @@ jobs:
         if: ${{ success() || failure() && steps.built.outcome == 'success' }}
         with:
           node-version: 20
-          architecture: ${{ matrix.arch }}
       - name: Smoke darwin-${{ matrix.arch }}, Node 20
         if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        run: $AS_ARCH node test/smoke.mjs
+        run: node test/smoke.mjs
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         if: ${{ success() || failure() && steps.built.outcome == 'success' }}
         with:
           node-version: 22
-          architecture: ${{ matrix.arch }}
       - name: Smoke darwin-${{ matrix.arch }}, Node 22
         if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        run: $AS_ARCH node test/smoke.mjs
+        run: node test/smoke.mjs
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         if: ${{ success() || failure() && steps.built.outcome == 'success' }}
         with:
           node-version: 23
-          architecture: ${{ matrix.arch }}
       - name: Smoke darwin-${{ matrix.arch }}, Node 23
         if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        run: $AS_ARCH node test/smoke.mjs
+        run: node test/smoke.mjs
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         if: ${{ success() || failure() && steps.built.outcome == 'success' }}
         with:
           node-version: 24
-          architecture: ${{ matrix.arch }}
       - name: Smoke darwin-${{ matrix.arch }}, Node 24
         if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        run: $AS_ARCH node test/smoke.mjs
+        run: node test/smoke.mjs
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         if: ${{ success() || failure() && steps.built.outcome == 'success' }}
         with:
           node-version: 25
-          architecture: ${{ matrix.arch }}
       - name: Smoke darwin-${{ matrix.arch }}, Node 25
         if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        run: $AS_ARCH node test/smoke.mjs
+        run: node test/smoke.mjs
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         if: ${{ success() || failure() && steps.built.outcome == 'success' }}
         with:
           node-version: 26
-          architecture: ${{ matrix.arch }}
       - name: Smoke darwin-${{ matrix.arch }}, Node 26
         if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        run: $AS_ARCH node test/smoke.mjs
+        run: node test/smoke.mjs
       # Full conformance for the running ABI, on the binaries being published:
       # conformance-linux and conformance-windows below are the same for theirs.
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        if: ${{ matrix.arch == 'arm64' && (success() || failure() && steps.built.outcome == 'success') }}
+        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
         with:
           node-version: 24
-      - name: Every suite on the binaries being published (arm64, Node 24)
-        if: ${{ matrix.arch == 'arm64' && (success() || failure() && steps.built.outcome == 'success') }}
+      - name: Every suite on the binaries being published (Node 24)
+        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
         env:
           MORO_ENGINE_REQUIRE_TRANSPORT: uv
         run: npm run test:suites

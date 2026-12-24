@@ -37,11 +37,11 @@ on:
         description: 'Prefix for the names of the artifacts this run uploads'
         type: string
         default: ''
-      # In a release run five jobs here would only do again what release.yml
+      # In a release run four jobs here would only do again what release.yml
       # does with the binaries it publishes - build them for every platform,
       # load them under every Node.js, run every suite on macOS and Windows -
-      # with builds that are thrown away: darwin, conformance-macos, linux-gnu,
-      # windows and conformance-windows are left to it. (linux-musl is not:
+      # with builds that are thrown away: darwin, linux-gnu, windows and
+      # conformance-windows are left to it. (linux-musl is not:
       # conformance-musl-uring needs its binaries. Nor are the pgo-* jobs: a
       # release builds with a profile if it can, and these fail when it cannot.)
       release:
@@ -92,6 +92,9 @@ jobs:
       # index.mjs, index.d.ts) plus caps/options in two; drift fails the gate.
       - name: Export-drift gate
         run: npm run check:exports
+      # Which runs are started again by themselves (retry.yml).
+      - name: Retry rule
+        run: node --test test/rerun-unstarted.test.mjs
 
   # Build the addon for the running Node's ABI, then run the conformance
   # suites against the real built engine. Linux builds use g++ (build.mjs
@@ -414,12 +417,17 @@ jobs:
 
   # ── Cross-platform build + smoke (every published binary flavor) ────────────
 
-  # Darwin: one arm64 host cross-targets both arches (build.mjs --arch flag).
+  # Darwin, on Intel Macs. Of those with Apple silicon GitHub has too few since
+  # November 2026: up to one job in five finds none within fifteen minutes and
+  # is cancelled, and with it every run it is part of. So nothing here needs
+  # one. What is published for Apple silicon is built, loaded under every
+  # Node.js and run through every suite in release.yml, on such a Mac, before
+  # it is published; here one ABI is cross-compiled for it (build.mjs --arch),
+  # so that code that does not compile there is seen in the push that brings it.
   darwin:
     if: ${{ !inputs.release }} # (left to release.yml in a release)
-    # Node 25/26's V8 headers use braced-init template args (P2308) that need
-    # clang 18+; the runner's Apple clang is older, so build with Homebrew LLVM.
-    runs-on: macos-26
+    runs-on: macos-26-intel
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # BoringSSL and ngtcp2 (inside the bundled-TLS binary) are built once per
@@ -427,7 +435,7 @@ jobs:
       # Restored here and saved as soon as the build is done (below), not at
       # the end of the job: a job that fails or is cancelled after building
       # would otherwise save nothing, and the next run builds it again for
-      # both architectures (about three minutes each on this runner).
+      # both architectures.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: tlscache
         with:
@@ -435,16 +443,15 @@ jobs:
             build/boringssl
             build/ngtcp2
           key: libraries-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('tools/boringssl.json', 'tools/boringssl.mjs', 'tools/ngtcp2.json', 'tools/ngtcp2.mjs') }}
-      - name: Use Homebrew LLVM (clang 18+ for Node 25/26 V8 headers)
+      - name: Use Homebrew LLVM
         run: |
-          brew list llvm >/dev/null 2>&1 || brew install llvm
-          command -v cmake >/dev/null || brew install cmake
-          echo "CXX=$(brew --prefix llvm)/bin/clang++" >> "$GITHUB_ENV"
+          CXX=$(sh tools/mac-toolchain.sh)
+          echo "CXX=$CXX" >> "$GITHUB_ENV"
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 24
-      - run: node tools/build.mjs --all --arch arm64
-      - run: node tools/build.mjs --all --arch x64
+      - run: node tools/build.mjs --all
+      - run: node tools/build.mjs --abi 137 --arch arm64
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: steps.tlscache.outputs.cache-hit != 'true'
         with:
@@ -457,130 +464,60 @@ jobs:
         with:
           name: ${{ inputs.artifact_prefix }}binaries-darwin
           path: build/*.node
-      # The load smoke of both darwin flavors runs here, on the runner that
-      # built them: macOS runners are the scarcest GitHub has, and each job
-      # queues for one of its own (a smoke leg waiting 16 minutes for a runner
-      # was cancelled). The suites run beside this job in conformance-macos,
-      # so that they do not wait for the build of every ABI. The smoke steps
-      # run whatever an earlier one did, so one run reports them all; a
-      # failed build stops the job.
-      # Load smoke, Node 20: darwin-arm64 natively; darwin-x64 (cross-built
-      # above, for Intel Macs) through Rosetta 2 under an x64 Node, so that
-      # process.arch === 'x64' selects that binary.
+      # Load smoke on the runner that built them, under every supported Node.js
+      # (as in linux-gnu below). The suites run beside this job, in pgo-macos,
+      # so that they do not wait for the build of every ABI.
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         if: ${{ success() || failure() && steps.built.outcome == 'success' }}
         with:
           node-version: 20
-      - name: Smoke darwin-arm64, Node 20
-        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        run: node test/smoke.mjs
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        with:
-          node-version: 20
-          architecture: x64 # runs via Rosetta 2 on the arm64 host
-      - name: Smoke darwin-x64 (Rosetta 2), Node 20
-        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        run: arch -x86_64 node test/smoke.mjs
-      # Load smoke, Node 22: darwin-arm64 natively; darwin-x64 (cross-built
-      # above, for Intel Macs) through Rosetta 2 under an x64 Node, so that
-      # process.arch === 'x64' selects that binary.
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        with:
-          node-version: 22
-      - name: Smoke darwin-arm64, Node 22
+      - name: Smoke darwin-x64, Node 20
         if: ${{ success() || failure() && steps.built.outcome == 'success' }}
         run: node test/smoke.mjs
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         if: ${{ success() || failure() && steps.built.outcome == 'success' }}
         with:
           node-version: 22
-          architecture: x64 # runs via Rosetta 2 on the arm64 host
-      - name: Smoke darwin-x64 (Rosetta 2), Node 22
-        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        run: arch -x86_64 node test/smoke.mjs
-      # Load smoke, Node 23: darwin-arm64 natively; darwin-x64 (cross-built
-      # above, for Intel Macs) through Rosetta 2 under an x64 Node, so that
-      # process.arch === 'x64' selects that binary.
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        with:
-          node-version: 23
-      - name: Smoke darwin-arm64, Node 23
+      - name: Smoke darwin-x64, Node 22
         if: ${{ success() || failure() && steps.built.outcome == 'success' }}
         run: node test/smoke.mjs
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         if: ${{ success() || failure() && steps.built.outcome == 'success' }}
         with:
           node-version: 23
-          architecture: x64 # runs via Rosetta 2 on the arm64 host
-      - name: Smoke darwin-x64 (Rosetta 2), Node 23
-        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        run: arch -x86_64 node test/smoke.mjs
-      # Load smoke, Node 24: darwin-arm64 natively; darwin-x64 (cross-built
-      # above, for Intel Macs) through Rosetta 2 under an x64 Node, so that
-      # process.arch === 'x64' selects that binary.
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        with:
-          node-version: 24
-      - name: Smoke darwin-arm64, Node 24
+      - name: Smoke darwin-x64, Node 23
         if: ${{ success() || failure() && steps.built.outcome == 'success' }}
         run: node test/smoke.mjs
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         if: ${{ success() || failure() && steps.built.outcome == 'success' }}
         with:
           node-version: 24
-          architecture: x64 # runs via Rosetta 2 on the arm64 host
-      - name: Smoke darwin-x64 (Rosetta 2), Node 24
-        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        run: arch -x86_64 node test/smoke.mjs
-      # Load smoke, Node 25: darwin-arm64 natively; darwin-x64 (cross-built
-      # above, for Intel Macs) through Rosetta 2 under an x64 Node, so that
-      # process.arch === 'x64' selects that binary.
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        with:
-          node-version: 25
-      - name: Smoke darwin-arm64, Node 25
+      - name: Smoke darwin-x64, Node 24
         if: ${{ success() || failure() && steps.built.outcome == 'success' }}
         run: node test/smoke.mjs
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         if: ${{ success() || failure() && steps.built.outcome == 'success' }}
         with:
           node-version: 25
-          architecture: x64 # runs via Rosetta 2 on the arm64 host
-      - name: Smoke darwin-x64 (Rosetta 2), Node 25
-        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        run: arch -x86_64 node test/smoke.mjs
-      # Load smoke, Node 26: darwin-arm64 natively; darwin-x64 (cross-built
-      # above, for Intel Macs) through Rosetta 2 under an x64 Node, so that
-      # process.arch === 'x64' selects that binary.
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        with:
-          node-version: 26
-      - name: Smoke darwin-arm64, Node 26
+      - name: Smoke darwin-x64, Node 25
         if: ${{ success() || failure() && steps.built.outcome == 'success' }}
         run: node test/smoke.mjs
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         if: ${{ success() || failure() && steps.built.outcome == 'success' }}
         with:
           node-version: 26
-          architecture: x64 # runs via Rosetta 2 on the arm64 host
-      - name: Smoke darwin-x64 (Rosetta 2), Node 26
+      - name: Smoke darwin-x64, Node 26
         if: ${{ success() || failure() && steps.built.outcome == 'success' }}
-        run: arch -x86_64 node test/smoke.mjs
+        run: node test/smoke.mjs
 
-  # Full conformance on macOS for the running ABI (arm64, Node 24) on the
-  # libuv transport. Its own runner beside `darwin`: it builds only the one
-  # ABI it runs, so the suites start minutes before the build of every ABI
-  # there would let them. Same Homebrew-LLVM CXX setup as `darwin`.
-  conformance-macos:
-    if: ${{ !inputs.release }} # (left to release.yml in a release)
-    runs-on: macos-26
-    timeout-minutes: 45
+  # The PGO cycle release.yml runs for the published macOS binaries, strict: a
+  # toolchain that cannot do it fails here, not in a release, where the cycle
+  # is lenient. (Every macOS binary of 1.4.0 was published without its profile,
+  # and nothing had failed.) Then smoke and every suite against the PGO'd
+  # binaries, on the libuv transport. On an Intel Mac, as `darwin`.
+  pgo-macos:
+    runs-on: macos-26-intel
+    timeout-minutes: 60
     env:
       MORO_ENGINE_REQUIRE_TRANSPORT: uv
     steps:
@@ -593,17 +530,16 @@ jobs:
             build/boringssl
             build/ngtcp2
           key: libraries-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('tools/boringssl.json', 'tools/boringssl.mjs', 'tools/ngtcp2.json', 'tools/ngtcp2.mjs') }}
-      - name: Use Homebrew LLVM (clang 18+ for Node 25/26 V8 headers)
+      - name: Use Homebrew LLVM
         run: |
-          brew list llvm >/dev/null 2>&1 || brew install llvm
-          command -v cmake >/dev/null || brew install cmake
-          echo "CXX=$(brew --prefix llvm)/bin/clang++" >> "$GITHUB_ENV"
+          CXX=$(sh tools/mac-toolchain.sh)
+          echo "CXX=$CXX" >> "$GITHUB_ENV"
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 24
-      - name: Build engine for this Node ABI
-        run: node tools/build.mjs
-      - name: Smoke + every node --test suite (package.json test:suites)
+      - name: PGO cycle (strict)
+        run: node tools/pgo.mjs --strict
+      - name: Smoke + every suite against the PGO-optimised binaries
         run: npm run test:smoke && npm run test:suites
 
   # Built as release.yml builds the shipped binaries: inside the glibc 2.28
@@ -1021,7 +957,7 @@ jobs:
       - asan-addon
       - fuzz-smoke
       - darwin
-      - conformance-macos
+      - pgo-macos
       - linux-gnu
       - linux-musl
       - windows
