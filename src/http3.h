@@ -1302,7 +1302,7 @@ class Session {
         (st.declared > 0 && !st.streamed && static_cast<size_t>(st.declared) > st.body.capacity() &&
          need >= static_cast<size_t>(st.declared) / kReserveShare)) {
       const size_t cap = st.body.capacity();
-      size_t target = need > cap && need >= kGrowFrom ? std::bit_ceil(std::max(need, cap + 1)) : 0;
+      size_t target = need > cap && need >= kGrowFrom ? bodyRoom(cap, need) : 0;
       size_t whole = 0;
       if (st.call && st.body.size() - st.complete >= grpc::kPrefix) {
         const size_t length = grpc::messageLength(st.body.data() + st.complete);

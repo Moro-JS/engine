@@ -16,7 +16,7 @@ import { sslFileOptions, fixturePem } from './tls-helpers.mjs';
 import { FT, END_STREAM, END_HEADERS, u32, h2frame, hpackBlock, requestFields, rawH2 } from './h2-client.mjs';
 import { H3Client, encodeSection, h3frame } from './http3-client.mjs';
 
-const T = { timeout: 30000 };
+const T = { timeout: Number(process.env.MORO_TEST_LIMIT_MS ?? 30000) };
 const CALL = 8;
 const TYPE = ['content-type', 'application/grpc'];
 
@@ -1109,7 +1109,7 @@ describe('gRPC', () => {
               for (let i = 0; i < 15; i++) st.write(h3frame(0x0, framed(Buffer.alloc(65000))));
               return st;
             });
-            await waitFor(() => calls.every((st) => st.stopCode === 0x100), { message: 'not told to stop' });
+            await waitFor(() => calls.every((st) => st.stopCode === 0x100), { timeout: T.timeout / 2, message: 'not told to stop' });
             for (const st of calls) assert.equal(how === 'answered', (await client.response(st)).reset === null);
             await delay(100);
             assert.equal(engine.probe().bufferBudget.held, 0, 'and nothing is kept of what it goes on to send');
@@ -1297,12 +1297,13 @@ describe('an HTTP/2 connection', () => {
         onRequest: onRequest ?? ((r) => engine.respond(r, 200, null, 'ok')),
         onAborted: (r) => aborted.push(r),
         onWritable: (r) => options.onWritable?.(r),
+        onReadable() {},
       },
       { http2: http2Options, idleTimeoutMs: 0, ...options }
     );
     const port = engine.listen(id, '127.0.0.1', 0);
     try {
-      await run(port, aborted);
+      await run(port, aborted, id);
     } finally {
       engine.close(id);
     }
@@ -1416,43 +1417,58 @@ describe('an HTTP/2 connection', () => {
     );
   });
 
-  it('can be over its limit by the PING it is sent', T, async () => {
-    // (The PING went out in the middle of the sweep's pass over the
-    // connections, and the one it closed was gone from under it.)
-    const limit = 256 * 1024;
-    const open = new Set();
+  it('can be over its limit by what the sweep sends it', T, async () => {
+    // Calls whose messages are not finished in time are given up by the sweep,
+    // with a frame for each. Here those alone are more than may wait for a
+    // client that does not read, so its connection is closed. (That was once
+    // done in the middle of the sweep's pass over the connections, which went on
+    // from one that was gone.)
+    const limit = 9000;
+    const calls = 700; // 13 bytes each
+    const piece = Buffer.alloc(4096 - 9);
+    const filling = new Set();
+    let begun = 0;
     const fill = (r) => {
-      while (open.has(r) && engine.write(r, 'x'));
+      while (filling.has(r) && engine.write(r, piece));
     };
+    // (A socket that was full has room again before it says so - on Linux when
+    // a third of it is free - and would take the frames. This finds that out.)
+    const more = setInterval(() => {
+      for (const r of filling) if (engine.write(r, 'x')) fill(r);
+    }, 100);
     await withServer(
-      { pingIntervalMs: 300 },
-      async (port, aborted) => {
-        const clients = [];
-        for (let i = 0; i < 8; i++) {
-          const c = await rawH2(port, { settings: [[4, 0x7fffffff]], connectionWindow: 0x7fffffff, read: false });
-          await c.send(h2frame(FT.HEADERS, END_HEADERS | END_STREAM, 1, hpackBlock(requestFields('GET', '/'))));
-          clients.push(c);
+      { maxConcurrentStreams: 1000 },
+      async (port, aborted, id) => {
+        engine.setGrpcStreaming(id, '/s/Up');
+        const clients = await Promise.all(
+          Array.from({ length: 6 }, () => rawH2(port, { settings: [[4, 0x7fffffff]], connectionWindow: 0x7fffffff, read: false }))
+        );
+        const head = hpackBlock(requestFields('POST', '/s/Up', [TYPE]));
+        const part = Buffer.from([0, 0, 0, 0, 16, 1]); // one byte of sixteen
+        for (const c of clients) {
+          const stream = (n) => [h2frame(FT.HEADERS, END_HEADERS, n, head), h2frame(FT.DATA, 0, n, part)];
+          await c.send(...Array.from({ length: calls }, (_, i) => stream(1 + 2 * i)).flat());
         }
-        await waitFor(() => open.size === 8);
-        await delay(2000);
-        const session = http2.connect(`http://127.0.0.1:${port}`);
-        session.on('error', () => {});
-        const again = session.request({ ':path': '/ok' });
-        const [head] = await once(again, 'response');
-        assert.equal(head[':status'], 200);
-        assert.ok(aborted.length <= 8);
-        session.destroy();
+        await waitFor(() => begun === calls * clients.length, { timeout: 20000, message: 'the calls are there' });
+        for (const c of clients) await c.send(h2frame(FT.HEADERS, END_HEADERS | END_STREAM, 1 + 2 * calls, hpackBlock(requestFields('GET', '/'))));
+        await waitFor(() => filling.size === clients.length, { timeout: 20000, message: 'the responses have begun' });
+        const responses = [...filling];
+        await waitFor(() => aborted.length >= calls * clients.length, { timeout: 20000, message: 'the calls are given up' });
+        await waitFor(() => responses.every((r) => aborted.includes(r)), { timeout: 5000, message: 'and their connections closed' });
+        assert.ok(!responses.includes(aborted[0]), 'for that, and not before');
+        assert.equal((await rawRequest(port, 'GET /ok HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n', { expectClose: true })).slice(-2), 'ok');
         for (const c of clients) c.destroy();
       },
       (r, m, path) => {
         if (path === '/ok') return engine.respond(r, 200, null, 'ok');
-        open.add(r);
+        if (path === '/s/Up') return void begun++;
         setImmediate(() => {
+          filling.add(r);
           engine.writeHead(r, 200, null);
-          if (engine.write(r, Buffer.alloc(limit - 2000))) fill(r);
+          fill(r);
         });
       },
-      { responseBackpressureLimit: limit, writeHighWaterMark: limit - 10, onWritable: fill }
-    );
+      { grpc: true, requestTimeoutMs: 3000, responseBackpressureLimit: limit, writeHighWaterMark: 4096, onWritable: fill }
+    ).finally(() => clearInterval(more));
   });
 });

@@ -1,18 +1,33 @@
 // What the client of one HTTP/2 or HTTP/3 connection may put upon the server:
 // how many frames that cost it nothing, and how much of the bodies it is
-// sending at once. The two sessions (http2.h, http3.h) keep the same rules,
-// and keep them here.
+// sending at once; and the steps a body's buffer grows in. The two sessions
+// (http2.h, http3.h) keep the same rules, and keep them here.
 //
 // Original-code policy applies (CONTRIBUTING.md).
 
 #pragma once
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 
 namespace moro {
 namespace engine {
+
+// What to reserve for `need` bytes in a string that has room for `room`: a
+// power of two, so that a body ends in a buffer of the same size whatever
+// pieces it came in, and at least twice what there was.
+//
+// That last is not only for the sake of growing seldom. libstdc++ takes
+// reserve() for a wish and makes it twice what there was whatever it is asked
+// for, so that from the size of a first piece it would go on doubling that and
+// never come to a power of two. (The other libraries give a few bytes more
+// than they are asked for, to a multiple of sixteen. Those are left out of the
+// count: twice a little more than a megabyte would be taken for a need of four.)
+inline size_t bodyRoom(size_t room, size_t need) {
+  return std::bit_ceil(std::max(need, 2 * (room - room % 64)));
+}
 
 // The budget for frames that make the server work for nothing. It refills at
 // kRate a second up to kBurst; a client that outruns it is told so and

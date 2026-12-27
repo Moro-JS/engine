@@ -14,18 +14,22 @@
 // connection keeps nothing but which ids it has told its client, and when
 // (Encoder). Writing a field that is there is a look at one slot and one
 // byte; nothing is hashed or compared on the way, and no connection holds a
-// copy of any text.
+// copy of any text. A header that an application sets response by response
+// is not prepared: its id is a hash of what it says.
 //
 // What goes in the table: the fields of templates, the date, a status or a
 // content length that comes again, and of the headers an application sets
-// response by response those that are seen a second time (a request id never
-// is). Set-Cookie never goes in, and is marked so that nobody between here
-// and the client puts it in a table either (6.2.3).
+// response by response those that the client is sent a second time (a request
+// id never is). Set-Cookie never goes in, and is marked so that nobody between
+// here and the client puts it in a table either (6.2.3).
+//
+// Nothing one client is sent shows in how anything is written to another.
 //
 // Original-code policy applies (CONTRIBUTING.md).
 
 #pragma once
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -163,6 +167,66 @@ inline void encodeStatus(std::string& out, int status) {
 // The server's fields
 // ---------------------------------------------------------------------------
 
+// A hash that whoever chooses what goes in can do nothing with, for want of
+// the key: SipHash (Aumasson and Bernstein, 2012), with kEach rounds for eight
+// bytes and kLast at the end. Written from the paper.
+template <int kEach, int kLast>
+class SipHash {
+ public:
+  SipHash(uint64_t k0, uint64_t k1)
+      : a_(k0 ^ 0x736f6d6570736575), b_(k1 ^ 0x646f72616e646f6d), c_(k0 ^ 0x6c7967656e657261), d_(k1 ^ 0x7465646279746573) {}
+
+  void word(uint64_t w) {
+    d_ ^= w;
+    for (int i = 0; i < kEach; i++) round();
+    a_ ^= w;
+  }
+  // The bytes of a text whose length has been told: two of the same length
+  // give different words. (The last word is the last eight bytes, some of
+  // which the one before it may have had.)
+  void text(std::string_view s) {
+    const char* const p = s.data();
+    const size_t n = s.size();
+    uint64_t w = 0;
+    if (n >= 8) {
+      for (size_t i = 0; i + 8 < n; i += 8) {
+        std::memcpy(&w, p + i, 8);
+        word(w);
+      }
+      std::memcpy(&w, p + n - 8, 8);
+    } else if (n >= 4) {
+      uint32_t from, to;
+      std::memcpy(&from, p, 4);
+      std::memcpy(&to, p + n - 4, 4);
+      w = uint64_t{to} << 32 | from;
+    } else {
+      for (size_t i = 0; i < n; i++) w = w << 8 | static_cast<unsigned char>(p[i]);
+    }
+    word(w);
+  }
+  uint64_t value() {
+    c_ ^= 0xff;
+    for (int i = 0; i < kLast; i++) round();
+    return a_ ^ b_ ^ c_ ^ d_;
+  }
+
+ private:
+  MORO_ALWAYS_INLINE void round() {
+    a_ += b_;
+    b_ = std::rotl(b_, 13) ^ a_;
+    a_ = std::rotl(a_, 32);
+    c_ += d_;
+    d_ = std::rotl(d_, 16) ^ c_;
+    a_ += d_;
+    d_ = std::rotl(d_, 21) ^ a_;
+    c_ += b_;
+    b_ = std::rotl(b_, 17) ^ c_;
+    c_ = std::rotl(c_, 32);
+  }
+
+  uint64_t a_, b_, c_, d_;
+};
+
 // The size of the table, which is what every client allows unless it says
 // otherwise (RFC 9113 6.5.2). One that allows less gets every field spelled
 // out: nobody asks for a smaller table to have it used.
@@ -178,12 +242,17 @@ struct Field {
   std::string literal;
 };
 
-// The ids. Those below kLengths are given out one after the other; a content
-// length and a status are their own.
+// The ids. Those below kHashes are given out one after the other; a content
+// length and a status are their own, and a header an application set on one
+// response has a hash for one (named()). The key of that is `k0` and `k1`,
+// which are to be random.
 class FieldBook {
  public:
   static constexpr uint64_t kLengths = uint64_t{1} << 63;
   static constexpr uint64_t kStatuses = uint64_t{1} << 62;
+  static constexpr uint64_t kHashes = uint64_t{1} << 61;
+
+  FieldBook(uint64_t k0, uint64_t k1) : k0_(k0), k1_(k1) {}
 
   // A field of a template, or the date: it will be sent again.
   Field lasting(std::string_view lowerName, std::string_view value) {
@@ -217,78 +286,21 @@ class FieldBook {
     return f;
   }
 
-  // A header an application set on one response, by its hash: null when it is
-  // not known, and the field it has been remembered as (remember()), the ones
-  // used last.
-  //
-  // It has two places it can be in, from different bits of the hash, and goes
-  // where it is less in the way. With one place each, two of the dozen headers
-  // a server sends every time would sooner or later have the same, and go on
-  // taking it from each other for as long as it runs. (So have the marks in
-  // the connection's table, Encoder::again().)
-  const Field* known(uint64_t h, std::string_view lowerName, std::string_view value) {
-    if (recent_ == nullptr) return nullptr;
-    Recent& r = *recent_;
-    for (const size_t set : {setOf(h), setOf(h >> 32)}) {
-      for (Known* k = &r.known[set]; k != &r.known[set] + 2; k++) {
-        if (k->hash != h || !k->is(lowerName, value)) continue;
-        k->used = ++r.clock;
-        return &k->field;
-      }
-    }
-    return nullptr;
+  // The id of a header an application set on one response. Nobody has a list of
+  // those: a list has an end, and what is on it depends on what other clients
+  // are sent. So two of them can have the same id, and a client be told the one
+  // for the other; the chance of that is one in 2^61 for any two, whoever chose
+  // them.
+  uint64_t named(std::string_view lowerName, std::string_view value) const {
+    SipHash<1, 3> h(k0_, k1_);
+    h.word(uint64_t{lowerName.size()} << 32 | value.size());
+    h.text(lowerName);
+    h.text(value);
+    return kHashes | (h.value() & (kHashes - 1));
   }
-  const Field* remember(uint64_t h, std::string_view lowerName, std::string_view value) {
-    if (recent_ == nullptr) recent_ = std::make_unique<Recent>();
-    Recent& r = *recent_;
-    Known* oldest = &r.known[setOf(h)];
-    for (Known* const k : {oldest + 1, &r.known[setOf(h >> 32)], &r.known[setOf(h >> 32) + 1]}) {
-      if (k->used < oldest->used) oldest = k;
-    }
-    Known& k = *oldest;
-    k.hash = h;
-    k.nameSize = lowerName.size();
-    k.text.assign(lowerName);
-    k.text.append(value);
-    k.used = ++r.clock;
-    k.field.size = static_cast<uint32_t>(k.text.size() + 32);
-    k.field.literal.clear();
-    encodeLiteral(k.field.literal, 0x40, 6, lowerName, value);
-    // (A template may have the same field.)
-    const uint64_t* lasting = lasting_.find(keyOf(lowerName, value));
-    k.field.id = lasting != nullptr ? *lasting : ++last_;
-    return &k.field;
-  }
-
-  // (Whatever two fields share a value: the texts are compared before one is
-  // taken for the other.)
-  static uint64_t hash(std::string_view name, std::string_view value) {
-    const text::KeyHash of;
-    return of(name) * 0x9e3779b97f4a7c15ull ^ of(value);
-  }
-  static constexpr size_t kMaxSeen = 2048;  // longer ones are spelled out each time
 
  private:
-  static constexpr size_t kSets = 64;  // of two fields each; a power of two
   static constexpr size_t kMaxLasting = 4096;
-  static size_t setOf(uint64_t h) { return h % kSets * 2; }
-
-  struct Known {
-    uint64_t hash = 0;
-    uint64_t used = 0;
-    size_t nameSize = 0;
-    std::string text;  // the name, and the value behind it
-    Field field;
-    bool is(std::string_view name, std::string_view value) const {
-      return nameSize == name.size() && text.size() == name.size() + value.size() &&
-             memcmp(text.data(), name.data(), name.size()) == 0 &&
-             memcmp(text.data() + name.size(), value.data(), value.size()) == 0;
-    }
-  };
-  struct Recent {
-    Known known[2 * kSets];
-    uint64_t clock = 0;
-  };
 
   static std::string keyOf(std::string_view name, std::string_view value) {
     std::string key(name);
@@ -297,9 +309,9 @@ class FieldBook {
     return key;
   }
 
+  const uint64_t k0_, k1_;
   uint64_t last_ = 0;
   StringMap<uint64_t> lasting_;
-  std::unique_ptr<Recent> recent_;
 };
 
 // ---------------------------------------------------------------------------
@@ -371,17 +383,15 @@ class Encoder {
   // has been sent and nothing else: what a header's value was for somebody else
   // must not show in how it is written here, or one who can have a value put in
   // a response could find out by trying.
-  void putSeen(std::string& out, FieldBook& book, std::string_view lowerName, std::string_view value) {
-    if (lowerName.size() + value.size() > FieldBook::kMaxSeen) return encodeField(out, lowerName, value);
-    const uint64_t h = FieldBook::hash(lowerName, value);
-    const Field* f = book.known(h, lowerName, value);
-    if (f != nullptr) {
-      uint32_t index = find(f->id);
-      if (index == 0) index = search(f->id);
-      if (index != 0) return byIndex(out, index);
-    }
-    if (!again(h)) return encodeField(out, lowerName, value);
-    put(out, f != nullptr ? *f : *book.remember(h, lowerName, value));  // (a template's can be there already)
+  void putSeen(std::string& out, const FieldBook& book, std::string_view lowerName, std::string_view value) {
+    const size_t size = lowerName.size() + value.size() + 32;
+    if (size > kMaxSeen) return encodeField(out, lowerName, value);
+    const uint64_t id = book.named(lowerName, value);
+    if (const uint32_t index = find(id); index != 0) return byIndex(out, index);
+    if (const uint32_t index = search(id); index != 0) return byIndex(out, index);
+    if (!again(id)) return encodeField(out, lowerName, value);
+    add(id, static_cast<uint32_t>(size));
+    encodeLiteral(out, 0x40, 6, lowerName, value);
   }
 
   void status(std::string& out, int status) {
@@ -432,6 +442,7 @@ class Encoder {
   static constexpr size_t kEntries = kTableSize / 32;     // as many as the table can have (4.1), a power of two
   static constexpr size_t kOnce = 64;                     // a power of two
   static constexpr uint32_t kFirstIndex = 62;             // of the newest entry (2.3.3)
+  static constexpr size_t kMaxSeen = kTableSize / 2;      // one that would leave less than that for the others is spelled out
 
   struct Slot {
     uint64_t id = 0;
@@ -442,10 +453,19 @@ class Encoder {
     uint64_t ids[kEntries];    // of the entries there are, by number
     uint16_t sizes[kEntries];
     uint16_t once[kOnce] = {};  // marks of fields that were spelled out (again)
-    uint8_t turn = 0;
+    uint16_t dice = 1;
     uint64_t count = 0;        // entries ever added
     uint64_t first = 0;        // the oldest that is still there
     uint32_t bytes = 0;
+
+    // 0 or 1, in no order that a response could be in step with (a shift
+    // register that comes round after 65,535).
+    size_t toss() {
+      dice = static_cast<uint16_t>(dice ^ (dice << 7));
+      dice = static_cast<uint16_t>(dice ^ (dice >> 9));
+      dice = static_cast<uint16_t>(dice ^ (dice << 8));
+      return dice & 1;
+    }
   };
 
   // The index of a field in the client's table, 0 when it is not there.
@@ -459,16 +479,22 @@ class Encoder {
     return kFirstIndex + static_cast<uint32_t>(t->count - 1 - s->at);
   }
 
-  // Whether this client has been given a field with this hash before, as far as
-  // that is remembered. (By two bytes. When they are another field's, this one
-  // is in the table the first time already, which is no harm.)
+  // Whether this client has been given the field with this hash before, as far
+  // as that is remembered. (By two bytes. When they are another field's, this
+  // one is in the table the first time already, which is no harm.)
+  //
+  // A mark has two places it can be in, never the same one twice. When others
+  // have both, chance decides which of them it takes: by any rule, two fields
+  // that come with every response could go on taking theirs from each other for
+  // as long as the connection lasts, and neither would ever be in the table.
   bool again(uint64_t h) {
     if (table_ == nullptr) table_ = std::make_unique<Table>();
     Table& t = *table_;
-    uint16_t* const place[2] = {&t.once[(h >> 12) % kOnce], &t.once[(h >> 44) % kOnce]};
+    const size_t at = (h >> 12) % kOnce;
+    uint16_t* const place[2] = {&t.once[at], &t.once[at ^ (1 + (h >> 44) % (kOnce - 1))]};
     const uint16_t mark = static_cast<uint16_t>((h ^ (h >> 24) ^ (h >> 48)) | 1);
     if (*place[0] == mark || *place[1] == mark) return true;
-    *place[*place[0] == 0 ? 0 : *place[1] == 0 ? 1 : ++t.turn & 1] = mark;
+    *place[*place[0] == 0 ? 0 : *place[1] == 0 ? 1 : t.toss()] = mark;
     return false;
   }
 

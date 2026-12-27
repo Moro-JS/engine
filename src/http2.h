@@ -1440,13 +1440,11 @@ class Session {
   // declared the body limit and sent a sixteenth of it had 480 MiB reserved
   // for 30 MiB sent. Past the bound a body grows with what arrives.
   //
-  // (A power of two above what there is, not above twice that: an allocator
-  // that rounds up gives a little more than it is asked for, and twice a
-  // little more than a megabyte is above two.) The message of a call says how
-  // long it will be, and that is taken as a declared length is.
+  // The message of a call says how long it will be, and that is taken as a
+  // declared length is.
   MORO_NOINLINE void roomFor(Stream& st, size_t need) {
     const size_t cap = st.body.capacity();
-    size_t target = need > cap && need >= kMinFrameSize ? std::bit_ceil(std::max(need, cap + 1)) : 0;
+    size_t target = need > cap && need >= kMinFrameSize ? bodyRoom(cap, need) : 0;
     size_t whole = 0;  // how much there will be of it
     if (st.call && st.body.size() - st.whole >= grpc::kPrefix) {
       const size_t length = grpc::messageLength(st.body.data() + st.whole);

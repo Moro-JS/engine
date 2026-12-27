@@ -3909,6 +3909,14 @@ class Server {
     }
   }
 
+  // Half of the key h2Book_ hashes headers with. (Were there no randomness to
+  // be had, the time the process began is what is left.)
+  static uint64_t secret() {
+    uint64_t k = text::kKeySeed;
+    RAND_bytes(reinterpret_cast<uint8_t*>(&k), sizeof(k));
+    return k;
+  }
+
   // The header block of a response: the status and the application's headers
   // (from the template's cache when there is one), then the Date field.
   // `headersBlock` is the HTTP/1 form the binding builds - "Name: value\r\n"
@@ -10937,7 +10945,7 @@ class Server {
   Connection* h2BatchParent_ = nullptr;  // the connection h2Batch_ is being dispatched for
   std::vector<std::pair<uint32_t, Connection*>> h2Waiters_;  // (reqId, connection) waiting for the socket to drain
   std::string h2Block_;                  // header block under construction
-  h2::FieldBook h2Book_;                 // what the headers of the responses are to every connection's encoder
+  h2::FieldBook h2Book_{secret(), secret()};  // what the headers of the responses are to every connection's encoder
   h2::Field h2Date_;                     // the Date field; made anew with the Date cache
   time_t h2DateAt_ = 0;
   // The lines every HTTP/1 response begins its header with: Date and, where

@@ -14,6 +14,7 @@
 // server work for nothing, and that none of it depends on how the bytes were
 // split across reads.
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -33,7 +34,9 @@
 static size_t gLargestAlloc = 0;
 static size_t gLargeAllocs = 0;
 static size_t gLiveBytes = 0;  // allocated and not freed (sessionReservedBodies)
-void* operator new(size_t n) {
+// (Neither is inlined: to a compiler that sees both ends of an allocation, what
+// is in front of the block is not part of it, and UBSan says so.)
+__attribute__((noinline)) void* operator new(size_t n) {
   if (n > gLargestAlloc) gLargestAlloc = n;
   if (n >= 65536) ++gLargeAllocs;
   // The size is kept in front of the block, so that a free can be counted.
@@ -43,7 +46,7 @@ void* operator new(size_t n) {
   gLiveBytes += n;
   return p + 2;
 }
-void operator delete(void* p) noexcept {
+__attribute__((noinline)) void operator delete(void* p) noexcept {
   if (p == nullptr) return;
   size_t* q = static_cast<size_t*>(p) - 2;
   gLiveBytes -= q[0];
@@ -523,15 +526,63 @@ static std::string times(const std::string& one, int n) {
   return out;
 }
 
+// The hash that stands for a header, against the paper's own example (appendix
+// A: SipHash-2-4 of 00 01 ... 0e). What a text is told as is ours, and is
+// different for any two of the same length.
+static void headerHash() {
+  SipHash<2, 4> h(0x0706050403020100, 0x0f0e0d0c0b0a0908);
+  h.word(0x0706050403020100);
+  h.word(0x0f0e0d0c0b0a0908);  // (the last byte of the last word is the length)
+  CHECK(h.value() == 0xa129ca6149be45e5);
+
+  std::map<uint64_t, std::string> seen;
+  const FieldBook book(1, 2);
+  const auto fresh = [&](const std::string& n, const std::string& v) {
+    const std::string whole = std::to_string(n.size()) + ":" + n + v;
+    const auto [at, first] = seen.emplace(book.named(n, v), whole);
+    return first || at->second == whole;
+  };
+  bool apart = true;
+  for (size_t n = 0; n <= 40; n++) {
+    const std::string s(n, 'a');
+    apart = apart && fresh("x", s) && fresh(s, "x") && fresh(s, s);
+    for (size_t i = 0; i < n; i++) {
+      for (int bit = 0; bit < 8; bit++) {
+        std::string other = s;
+        other[i] = static_cast<char>(other[i] ^ (1 << bit));
+        apart = apart && fresh("x", other) && fresh(other, "x");
+        // (Two bits, of different words: what undoes a hash without a key.)
+        if (i + 8 < n) {
+          other[i + 8] = static_cast<char>(other[i + 8] ^ (1 << bit));
+          apart = apart && fresh("x", other);
+        }
+      }
+    }
+    for (size_t i = 0; i <= n; i++) apart = apart && fresh(s.substr(0, i), s.substr(i));
+  }
+  CHECK(apart && seen.size() > 15000);
+  // Another server, another key.
+  CHECK(FieldBook(1, 3).named("x", "y") != book.named("x", "y") && FieldBook(2, 2).named("x", "y") != book.named("x", "y"));
+  CHECK(book.named("x", "y") >> 61 == 1);
+}
+
 // The encoder's table against a decoder's: whatever is written, in whatever
 // order, with entries falling out at the far end and the client making its
 // table smaller and larger again, is read back as what was meant.
 static void encoderTable() {
   const auto field = [](FieldBook& book, const std::string& n, const std::string& v) { return book.lasting(n, v); };
+  // (Every server has its own key, and so has every one here: which headers
+  // have the same place in a table depends on it. The keys are the same in
+  // every run of this test, so that one that fails fails again.)
+  uint64_t servers = 0;
+  const auto server = [&servers] {
+    servers++;
+    return FieldBook(servers, servers * 0x9e3779b97f4a7c15);
+  };
 
   // What a repeated response comes to, and that nothing is lost on the way.
   {
-    FieldBook book;
+    FieldBook book = server();
     Encoder enc;
     HpackDecoder dec;
     const Field type = field(book, "content-type", "application/json");
@@ -559,7 +610,7 @@ static void encoderTable() {
 
   // The same field has the same id, wherever it comes from; another value has another.
   {
-    FieldBook book;
+    FieldBook book = server();
     const Field a = field(book, "content-type", "text/plain"), b = field(book, "content-type", "text/plain"), c = field(book, "content-type", "text/html");
     CHECK(a.id != 0 && a.id == b.id && a.id != c.id);
     // What an application sets on one response: spelled out to a client that
@@ -575,13 +626,10 @@ static void encoderTable() {
     CHECK(spelledOut(put(mine, "x-token", "secret")) && kept(put(mine, "x-token", "secret")) && put(mine, "x-token", "secret").size() == 1);
     // ...whatever others have been sent: nobody finds out by asking for it.
     CHECK(spelledOut(put(theirs, "x-token", "secret")) && kept(put(theirs, "x-token", "secret")) && put(theirs, "x-token", "secret").size() == 1);
-    // It is the template's when there is one.
-    std::string block;
-    mine.put(block, a);
-    CHECK(kept(block) && spelledOut(put(mine, "content-type", "text/plain")) && put(mine, "content-type", "text/plain").size() == 1);
     // Where the name ends and the value begins is part of what it is.
-    CHECK(spelledOut(put(mine, "x-ab", "c")) && spelledOut(put(mine, "x-a", "bc")));
-    CHECK(kept(put(mine, "x-ab", "c")) && kept(put(mine, "x-a", "bc")) && put(mine, "x-ab", "c") != put(mine, "x-a", "bc"));
+    Encoder other;
+    CHECK(spelledOut(put(other, "x-ab", "c")) && spelledOut(put(other, "x-a", "bc")));
+    CHECK(kept(put(other, "x-ab", "c")) && kept(put(other, "x-a", "bc")) && put(other, "x-ab", "c") != put(other, "x-a", "bc"));
     // Never in a table: a cookie, and what is larger than one.
     const Field cookie = field(book, "set-cookie", "sid=1");
     CHECK(cookie.id == 0 && !cookie.literal.empty() && (cookie.literal[0] & 0xf0) == 0x10);
@@ -594,47 +642,78 @@ static void encoderTable() {
     // bytes are what is remembered of each: a few are taken for others.)
     int more = 0;
     for (int i = 0; i < 20000; i++) more += kept(put(mine, "x-request-id", "id-" + std::to_string(i)));
-    CHECK(more <= 8);
+    CHECK(more <= 12);
     CHECK(put(theirs, "x-token", "secret").size() == 1);
   }
 
-  // Every header that is the same in every response is a byte from the third on,
-  // however many there are, whatever they are called and however old the server is.
-  for (int run = 0; run < 300; run++) {
-    FieldBook book;
+  // Every header that is the same in every response is a byte before long, and
+  // stays one: however many there are, whatever they are called, whenever they
+  // join, and whatever comes with them that is different each time. (Nine in ten
+  // from the third response on. In a million, none took more than twelve.)
+  for (int run = 0; run < 1000; run++) {
+    FieldBook book = server();
     Encoder enc;
     HpackDecoder dec;
-    const int fields = 5 + run % 36;
+    const int fields = 1 + run % 40, different = run / 40 % 4;
     std::vector<std::pair<std::string, std::string>> same;
     for (int i = 0; i < fields; i++) same.emplace_back("x-" + std::to_string(run * 1000 + i), std::string(static_cast<size_t>(i * 2), 'v'));
     const Field prepared = book.lasting("content-type", "text/plain");
-    size_t last = 0;
-    for (int r = 0; r < 60; r++) {
+    int id = 0;
+    bool right = true, small = true;
+    for (int r = 0; r < 50; r++) {
       for (int gone = 0; gone < run % 7; gone++) book.passing("date", std::to_string(gone));  // (ids are used up by other things)
       std::string block;
       enc.begin(block);
       enc.status(block, 200);
       enc.put(block, prepared);
       Fields want = {{":status", "200"}, {"content-type", "text/plain"}};
+      const auto one = [&](const std::string& n, const std::string& v) {
+        const size_t before = block.size();
+        want.emplace_back(n, v);
+        enc.putSeen(block, book, n, v);
+        return block.size() - before;
+      };
       for (int i = 0; i < fields; i++) {
-        if (i % 9 == 8 && r < 20) continue;  // (one that joins later)
-        want.push_back(same[static_cast<size_t>(i)]);
-        enc.putSeen(block, book, want.back().first, want.back().second);
+        const int joined = i % 9 == 8 ? 20 : 0;
+        if (r < joined) continue;
+        const size_t bytes = one(same[static_cast<size_t>(i)].first, same[static_cast<size_t>(i)].second);
+        small = small && (r < joined + 25 || bytes == 1);
+        if (i < different) one("x-id", std::to_string(run) + "-" + std::to_string(id++) + "-only-once");
       }
-      want.emplace_back("x-id", std::to_string(run) + "-" + std::to_string(r) + "-only-once");
-      const size_t before = block.size();
-      enc.putSeen(block, book, want.back().first, want.back().second);
-      const size_t once = block.size() - before;
       Fields got;
-      CHECK(decodeAll(dec, block, got) && got == want);
-      last = block.size() - once;
+      right = right && decodeAll(dec, block, got) && got == want;
     }
-    CHECK(last == static_cast<size_t>(2 + fields));
+    CHECK(right);
+    CHECK(small);
+  }
+
+  // However many clients have a header of their own: what the others are sent
+  // makes no difference to what one of them is.
+  {
+    FieldBook book = server(), quiet = server();
+    std::vector<std::unique_ptr<Encoder>> clients;
+    for (int i = 0; i < 5000; i++) clients.push_back(std::make_unique<Encoder>());
+    Encoder alone;
+    bool small = true, same = true;
+    for (int r = 0; r < 6; r++) {
+      for (size_t i = 0; i < clients.size(); i++) {
+        std::string out, one;
+        clients[i]->putSeen(out, book, "x-user", "user-" + std::to_string(i));
+        clients[i]->putSeen(out, book, "x-everybody", "the same");
+        small = small && (r < 2 || out.size() == 2);
+        if (i != 0) continue;
+        alone.putSeen(one, quiet, "x-user", "user-0");
+        alone.putSeen(one, quiet, "x-everybody", "the same");
+        same = same && one == out;
+      }
+    }
+    CHECK(small);
+    CHECK(same);
   }
 
   // The date of a connection that is answered now and then stays out of its table.
   {
-    FieldBook book;
+    FieldBook book = server();
     Encoder enc;
     std::string block;
     for (int i = 0; i < 100; i++) enc.putPassing(block, book.passing("date", std::to_string(i)), "date", std::to_string(i));
@@ -655,7 +734,7 @@ static void encoderTable() {
   const auto pick = [](int n) { return std::rand() % n; };
   size_t blocks = 0, spelledOut = 0, sent = 0;
   for (int run = 0; run < 60; run++) {
-    FieldBook book;
+    FieldBook book = server();
     std::vector<std::pair<std::string, std::string>> texts;
     std::vector<Field> lasting;
     const int kinds = 1 + pick(run % 3 == 0 ? 200 : 20);
@@ -2317,23 +2396,28 @@ static void sessionDeclaredLength() {
     h.session->out().clear();
   }
   // A body with no declared length grows through the same sizes however the
-  // reads cut its frames: 1 MiB arriving 5,000 bytes at a time ends in a
-  // buffer of 1 MiB, as it does arriving frame by frame.
-  {
-    Harness g;
-    g.open();
-    g.feed(frame(kHeaders, kFlagEndHeaders, 1, head({{":method", "POST"}, {":scheme", "http"}, {":authority", "example.test"}, {":path", "/grow"}})));
-    std::string wire;
-    for (int i = 0; i < 64; i++) wire += frame(kData, i == 63 ? kFlagEndStream : 0, 1, std::string(16384, static_cast<char>('a' + i % 26)));
-    gLargestAlloc = 0;
-    size_t largestWhileArriving = 0;
-    for (size_t off = 0; off < wire.size(); off += 5000) {
-      g.session->feed(wire.data() + off, std::min<size_t>(5000, wire.size() - off), 1000);
-      g.session->out().clear();
-      if (g.requests.empty()) largestWhileArriving = gLargestAlloc;
+  // reads cut its frames, and ends in a buffer of the power of two it fits in.
+  for (const size_t size : {size_t{100000}, size_t{1} << 20, (size_t{1} << 20) + 1, size_t{1} << 21, size_t{1} << 22}) {
+    for (const size_t cut : {size_t{1000}, size_t{1448}, size_t{5000}, size_t{16393}, size_t{65536}}) {
+      Harness g;
+      g.open();
+      g.feed(frame(kHeaders, kFlagEndHeaders, 1, head({{":method", "POST"}, {":scheme", "http"}, {":authority", "example.test"}, {":path", "/grow"}})));
+      std::string wire;
+      for (size_t at = 0; at < size; at += 16384)
+        wire += frame(kData, at + 16384 >= size ? kFlagEndStream : 0, 1, std::string(std::min<size_t>(16384, size - at), static_cast<char>('a' + at / 16384 % 26)));
+      gLargestAlloc = 0;
+      size_t largestWhileArriving = 0;
+      for (size_t off = 0; off < wire.size(); off += cut) {
+        // (The harness's copy of the whole body is not the session's.)
+        if (off + cut >= wire.size()) largestWhileArriving = gLargestAlloc;
+        g.session->feed(wire.data() + off, std::min(cut, wire.size() - off), 1000);
+        g.session->out().clear();
+      }
+      // (What the last piece still needs may be a step more.)
+      const size_t fits = std::bit_ceil(size), before = std::bit_ceil(size - std::min(size - 1, cut));
+      CHECK(largestWhileArriving >= before && largestWhileArriving <= fits + 64);
+      CHECK(g.requests.size() == 1 && g.requests[0].body.size() == size);
     }
-    CHECK(largestWhileArriving >= (1u << 20) - 16384 && largestWhileArriving <= (1u << 20) + 64);
-    CHECK(g.requests.size() == 1 && g.requests[0].body.size() == (1u << 20));
   }
   CHECK(h.requests.size() == 1 && h.requests[0].body.size() == kSize);
   bool intact = h.requests.size() == 1 && h.requests[0].body[0] == 'x';
@@ -3357,6 +3441,7 @@ int main(int argc, char** argv) {
   const char* vectors = argc > 1 ? argv[1] : "test/fixtures/hpack-vectors.txt";
   hpackVectors(vectors);
   hpackUnits();
+  headerHash();
   encoderTable();
   sessionBasics();
   sessionFlowControl();

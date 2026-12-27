@@ -16,6 +16,7 @@
 // bytes were cut, that every byte and every stream is accounted for when it is
 // over - and what no client could bring about in reasonable time.
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -32,15 +33,18 @@
 
 static size_t gLiveBytes = 0;  // allocated and not freed
 static size_t gPeakBytes = 0;
-void* operator new(size_t n) {
+static size_t gLargestAlloc = 0;  // since it was last cleared
+// (Not inlined, for UBSan's sake: http2-unit.cpp.)
+__attribute__((noinline)) void* operator new(size_t n) {
   size_t* p = static_cast<size_t*>(std::malloc(n + 16));
   if (p == nullptr) std::abort();
   p[0] = n;
   gLiveBytes += n;
   if (gLiveBytes > gPeakBytes) gPeakBytes = gLiveBytes;
+  if (n > gLargestAlloc) gLargestAlloc = n;
   return p + 2;
 }
-void operator delete(void* p) noexcept {
+__attribute__((noinline)) void operator delete(void* p) noexcept {
   if (p == nullptr) return;
   size_t* q = static_cast<size_t*>(p) - 2;
   gLiveBytes -= q[0];
@@ -1013,6 +1017,27 @@ static void sessionLimits() {
     }
     CHECK(w.s->arriving() >= (3u << 20) && w.s->arriving() <= (7u << 20));
     CHECK(w.s->memory() >= w.s->arriving() && w.s->memory() < w.s->arriving() + 16 * 1024);
+  }
+  // A body whose length is not declared ends in a buffer of the power of two it
+  // fits in, whatever pieces it came in.
+  for (const size_t size : {size_t{100000}, size_t{1} << 20, (size_t{1} << 20) + 1, size_t{1} << 22}) {
+    for (const size_t cut : {size_t{1000}, size_t{1200}, size_t{5000}, size_t{65536}}) {
+      Wire w;
+      hello(w);
+      w.send(0, request("/", {}, "POST") + varint(kFrameData) + varint(size));
+      w.read();
+      gLargestAlloc = 0;
+      size_t largestWhileArriving = 0;
+      for (size_t off = 0; off < size; off += cut) {
+        // (The test's own record of the whole request is not the session's.)
+        if (off + cut >= size) largestWhileArriving = gLargestAlloc;
+        w.send(0, std::string(std::min(cut, size - off), 'x'), off + cut >= size);
+        w.read();
+      }
+      const size_t fits = std::bit_ceil(size), before = std::bit_ceil(size - std::min(size - 1, cut));
+      CHECK(largestWhileArriving >= before && largestWhileArriving <= fits + 64);
+      CHECK(w.dispatched == 1 && w.s->error() == 0);
+    }
   }
   {  // The room for a small body is set aside with the head, and counts from then on.
     Wire w;
