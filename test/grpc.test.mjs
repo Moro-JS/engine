@@ -772,7 +772,7 @@ describe('gRPC', () => {
             await c.send(...out);
             return streams.every((st) => c.stream(st.id).ended);
           },
-          { timeout: 15000, interval: 1, message: 'the connection has stopped' }
+          { timeout: T.timeout / 2, interval: 0, message: 'the connection has stopped' }
         );
         c.destroy();
         server.close();

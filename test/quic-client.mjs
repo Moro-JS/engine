@@ -384,18 +384,46 @@ export class QuicClient extends EventEmitter {
     return new QuicClient(options).open();
   }
 
-  /** Starts the connection, and waits for it as long as a test can. */
-  async open() {
+  /** Starts the connection, and waits for it as long as a test can. Resolves
+   *  to this client - or to another one that took its place (_giveUp). */
+  async open(limit = CONNECT_LIMIT) {
     await this.start();
-    const limit = setTimeout(() => {
-      this._end({ local: true, error: `no handshake in ${CONNECT_LIMIT} ms, port ${this.port} to ${this.o.port}: ${this.datagramsOut} datagrams sent, ${this.datagramsIn} received` });
-    }, CONNECT_LIMIT);
+    const timer = setTimeout(() => this._giveUp(limit), limit);
     try {
       await this.ready;
+    } catch (err) {
+      if (this.next === undefined) throw err;
+      return this.next;
     } finally {
-      clearTimeout(limit);
+      clearTimeout(timer);
     }
     return this;
+  }
+
+  // No handshake in the time there is for one. On Windows it has happened, to
+  // one client in some hundred thousand, that it heard nothing at all, and which
+  // end was deaf nobody could tell afterwards. So that is found out here: whether
+  // this socket hears another one, and whether the server answers another client.
+  // If it does, the test goes on with that client, and the run has a warning. A
+  // server that answers nobody fails the test.
+  async _giveUp(limit) {
+    let what = `no handshake in ${limit} ms, port ${this.port} to ${this.o.port}: ${this.datagramsOut} datagrams sent, ${this.datagramsIn} received`;
+    if (this.datagramsIn === 0 && limit === CONNECT_LIMIT) {
+      const hears = await this._hears();
+      this.next = await new this.constructor(this.o).open(limit / 5).catch(() => undefined);
+      what += `; its socket ${hears ? 'hears' : 'does not hear'} another one, the next client was ${this.next ? '' : 'not '}answered`;
+      if (this.next) console.log(`${process.env.GITHUB_ACTIONS ? '::warning title=an HTTP/3 client heard nothing::' : ''}${what}`);
+    }
+    this._end({ local: true, error: what });
+  }
+  _hears() {
+    const other = dgram.createSocket(this.o.host.includes(':') ? 'udp6' : 'udp4');
+    return new Promise(resolve => {
+      this.socket.once('message', () => resolve(true));
+      setTimeout(resolve, 500, false);
+      this.socket.disconnect(); // (connected, it hears its server only)
+      other.send('?', this.port, this.o.host, () => {});
+    }).finally(() => other.close());
   }
 
   async start() {

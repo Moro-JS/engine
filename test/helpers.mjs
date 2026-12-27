@@ -443,13 +443,15 @@ export const responsesComplete = (n = 1, opts) => (raw) => parseResponses(raw, o
 
 export const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** Poll `predicate` until true or `timeout` elapses (then throw `message`). */
+/** Poll `predicate` until true or `timeout` elapses (then throw `message`).
+ *  `interval` 0 is a turn of the event loop: the shortest timer takes a
+ *  millisecond, and sixteen on Windows. */
 export async function waitFor(predicate, { timeout = 2000, interval = 10, message = 'condition not met in time' } = {}) {
   const deadline = Date.now() + timeout;
   for (;;) {
     if (await predicate()) return;
     if (Date.now() >= deadline) break;
-    await delay(interval);
+    await (interval === 0 ? new Promise(setImmediate) : delay(interval));
   }
   if (await predicate()) return;
   throw new Error(message);

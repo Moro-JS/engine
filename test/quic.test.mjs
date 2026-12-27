@@ -514,6 +514,11 @@ describe('QUIC', { skip: available ? false : 'this binary has no HTTP/3' }, () =
     // goes on sending it when the server is closed.
     describe('what was answered before close() is delivered', () => {
       const big = crypto.randomBytes(3000000);
+      // (Three times what a client lets the server send unasked: it has to open
+      // its window twice more, with the server closed. All of it has to be there
+      // in the three seconds the endpoint gives it, on the slowest machine too.)
+      const window = 256 * 1024;
+      const long = big.subarray(0, 3 * window);
       const ways = {
         'in the handler': (server, ctx, body) => {
           ctx.respond(200, null, body);
@@ -532,7 +537,7 @@ describe('QUIC', { skip: available ? false : 'this binary has no HTTP/3' }, () =
       };
       for (const [what, act] of Object.entries(ways)) {
         it(what, T, async () => {
-          for (const body of [Buffer.from('the last word'), big]) {
+          for (const body of [Buffer.from('the last word'), long]) {
             let server;
             const seen = [];
             const handler = ctx => {
@@ -542,7 +547,7 @@ describe('QUIC', { skip: available ? false : 'this binary has no HTTP/3' }, () =
             server = await serve({}, handler);
             // One client asks first thing - the answer is then the first there
             // is on its connection - and has other requests on the way.
-            const c = await H3Client.connect({ port: server.port });
+            const c = await H3Client.connect({ port: server.port, window, streamWindow: window });
             const other = await H3Client.connect({ port: server.port });
             const idle = await H3Client.connect({ port: server.port });
             try {
@@ -551,13 +556,16 @@ describe('QUIC', { skip: available ? false : 'this binary has no HTTP/3' }, () =
               await waitFor(() => seen.length === 2);
               const began = Date.now();
               const last = await c.request({ path: '/last' });
+              const took = Date.now() - began;
               assert.equal(last.status, 200);
               assert.ok(last.body.equals(body));
               for (const client of [c, other, idle]) {
                 const how = await client.closed;
                 assert.deepEqual([how.app, how.code], [true, H3.NO_ERROR]);
               }
-              assert.ok(Date.now() - began < 2500, 'as soon as it is there');
+              // (Not when the three seconds are over. How long the answer took is
+              // the machine's business.)
+              assert.ok(Date.now() - began - took < 1000, 'as soon as it is there');
               // The others were given up, and are told apart: what a handler
               // had seen, and what nobody has looked at.
               assert.equal((await never[0]).reset, H3.REQUEST_CANCELLED);
