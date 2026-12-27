@@ -16,6 +16,9 @@ import tls from 'node:tls';
 import { spawnSync } from 'node:child_process';
 import { loadEngine, startFixtureServer, rawRequest, parseResponse, waitFor, delay } from './helpers.mjs';
 import { sslFileOptions, fixturePem, openRawTls } from './tls-helpers.mjs';
+import {
+  FT, END_STREAM, END_HEADERS, u32, h2frame, hpackBlock, requestFields, h2get, rawH2,
+} from './h2-client.mjs';
 
 const T = { timeout: 30000 };
 const sha = (b) => crypto.createHash('sha256').update(b).digest('hex');
@@ -44,208 +47,6 @@ function request(session, headers, body, { onStream } = {}) {
     if (onStream) onStream(stream);
     if (body !== undefined) stream.end(body);
   });
-}
-
-// ---- a client that writes frames by hand ----
-//
-// For what a real client never does: opening its windows and not reading,
-// resetting a stream between two frames, sending bytes a compliant encoder
-// would not. Header blocks are literals without indexing; the server's
-// blocks are decoded from the two forms its encoder writes (a static index
-// for the status, literals with a new or a static name).
-const FT = { DATA: 0, HEADERS: 1, PRIORITY: 2, RST_STREAM: 3, SETTINGS: 4, PING: 6, GOAWAY: 7, WINDOW_UPDATE: 8 };
-const END_STREAM = 0x1;
-const END_HEADERS = 0x4;
-const H2_PREFACE = Buffer.from('PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n');
-const STATIC_NAMES = {
-  8: ':status', 18: 'accept-ranges', 20: 'access-control-allow-origin', 21: 'age', 22: 'allow', 24: 'cache-control',
-  25: 'content-disposition', 26: 'content-encoding', 27: 'content-language', 28: 'content-length', 29: 'content-location',
-  30: 'content-range', 31: 'content-type', 33: 'date', 34: 'etag', 36: 'expires', 44: 'last-modified', 45: 'link',
-  46: 'location', 53: 'retry-after', 54: 'server', 55: 'set-cookie', 56: 'strict-transport-security', 59: 'vary',
-  61: 'www-authenticate',
-};
-const STATIC_STATUS = { 0x88: '200', 0x89: '204', 0x8a: '206', 0x8b: '304', 0x8c: '400', 0x8d: '404', 0x8e: '500' };
-
-const u32 = (v) => {
-  const b = Buffer.alloc(4);
-  b.writeUInt32BE(v >>> 0);
-  return b;
-};
-function h2frame(type, flags, stream, payload = Buffer.alloc(0)) {
-  const head = Buffer.alloc(9);
-  head.writeUIntBE(payload.length, 0, 3);
-  head[3] = type;
-  head[4] = flags;
-  head.writeUInt32BE(stream >>> 0, 5);
-  return Buffer.concat([head, payload]);
-}
-function hpackInt(prefixBits, value) {
-  const mask = (1 << prefixBits) - 1;
-  if (value < mask) return [value];
-  const out = [mask];
-  value -= mask;
-  while (value >= 128) {
-    out.push((value & 0x7f) | 0x80);
-    value >>>= 7;
-  }
-  out.push(value);
-  return out;
-}
-function hpackBlock(fields) {
-  const parts = [];
-  for (const [name, value] of fields) {
-    const n = Buffer.from(name, 'latin1');
-    const v = Buffer.from(value, 'latin1');
-    parts.push(Buffer.from([0, ...hpackInt(7, n.length)]), n, Buffer.from(hpackInt(7, v.length)), v);
-  }
-  return Buffer.concat(parts);
-}
-const requestFields = (method, path, extra = [], authority = 'h2.test') => [
-  [':method', method],
-  [':scheme', 'http'],
-  [':path', path],
-  ...(authority === null ? [] : [[':authority', authority]]),
-  ...extra,
-];
-// A whole request without a body: HEADERS with END_STREAM.
-const h2get = (stream, path, extra = [], method = 'GET') =>
-  h2frame(FT.HEADERS, END_HEADERS | END_STREAM, stream, hpackBlock(requestFields(method, path, extra)));
-function h2settings(pairs = []) {
-  const b = Buffer.alloc(pairs.length * 6);
-  pairs.forEach(([id, value], i) => {
-    b.writeUInt16BE(id, i * 6);
-    b.writeUInt32BE(value >>> 0, i * 6 + 2);
-  });
-  return h2frame(FT.SETTINGS, 0, 0, b);
-}
-function decodeResponseBlock(block) {
-  const fields = [];
-  let pos = 0;
-  const int = (prefixBits) => {
-    const mask = (1 << prefixBits) - 1;
-    let value = block[pos++] & mask;
-    if (value < mask) return value;
-    let shift = 0;
-    for (;;) {
-      const b = block[pos++];
-      value += (b & 0x7f) << shift;
-      if (!(b & 0x80)) return value;
-      shift += 7;
-    }
-  };
-  const str = () => {
-    const len = int(7);
-    const out = block.subarray(pos, pos + len).toString('latin1');
-    pos += len;
-    return out;
-  };
-  while (pos < block.length) {
-    if (block[pos] & 0x80) {
-      fields.push([':status', STATIC_STATUS[block[pos++]] ?? '?']);
-      continue;
-    }
-    const index = int(4);
-    const name = index === 0 ? str() : STATIC_NAMES[index] ?? `#${index}`;
-    fields.push([name, str()]);
-  }
-  return fields;
-}
-
-// Connects, sends the preface and SETTINGS (`settings`: [id, value] pairs),
-// and keeps what comes back per stream: { status, fields, bytes, ended, rst }.
-// `secure`: over TLS with ALPN h2. `read: false`: the socket is never read
-// until resume() - the peer the write high-water mark is there for.
-async function rawH2(port, { settings = [], read = true, keepBody = false, secure = false, connectionWindow = 0 } = {}) {
-  const socket = secure
-    ? tls.connect({ host: '127.0.0.1', port, servername: 'localhost', ca: fixturePem('ca.pem'), ALPNProtocols: ['h2'] })
-    : net.connect(port, '127.0.0.1');
-  const c = { socket, streams: new Map(), frames: [], closed: false, goaway: -1, received: 0, dataFrames: 0 };
-  const stream = (id) => {
-    let st = c.streams.get(id);
-    if (!st) c.streams.set(id, (st = { status: undefined, fields: [], bytes: 0, body: [], ended: false, rst: -1, headerFrames: 0 }));
-    return st;
-  };
-  const onFrame = (f, payload) => {
-    if (f.type === FT.DATA) {
-      const st = stream(f.stream);
-      c.dataFrames++;
-      st.bytes += f.length;
-      if (keepBody && payload) st.body.push(payload);
-      if (f.flags & END_STREAM) st.ended = true;
-      return;
-    }
-    c.frames.push({ type: f.type, flags: f.flags, stream: f.stream, payload });
-    if (f.type === FT.HEADERS) {
-      const st = stream(f.stream);
-      st.headerFrames++;
-      const fields = decodeResponseBlock(payload);
-      if (fields[0]?.[1] !== '100') {
-        st.fields = fields;
-        st.status = Number(fields[0]?.[1]);
-      }
-      if (f.flags & END_STREAM) st.ended = true;
-    } else if (f.type === FT.RST_STREAM) {
-      stream(f.stream).rst = payload.readUInt32BE(0);
-    } else if (f.type === FT.GOAWAY) {
-      c.goaway = payload.readUInt32BE(4);
-    }
-  };
-  const head = Buffer.alloc(9);
-  let have = 0;
-  let need = -1;
-  let cur = null;
-  let parts = [];
-  socket.on('data', (chunk) => {
-    c.received += chunk.length;
-    let pos = 0;
-    while (pos < chunk.length) {
-      if (need < 0) {
-        const n = Math.min(9 - have, chunk.length - pos);
-        chunk.copy(head, have, pos, pos + n);
-        have += n;
-        pos += n;
-        if (have < 9) break;
-        have = 0;
-        cur = { length: head.readUIntBE(0, 3), type: head[3], flags: head[4], stream: head.readUInt32BE(5) & 0x7fffffff };
-        need = cur.length;
-        parts = [];
-        if (need === 0) {
-          need = -1;
-          onFrame(cur, Buffer.alloc(0));
-        }
-        continue;
-      }
-      const n = Math.min(need, chunk.length - pos);
-      if (cur.type !== FT.DATA || keepBody) parts.push(chunk.subarray(pos, pos + n));
-      pos += n;
-      need -= n;
-      if (need === 0) {
-        need = -1;
-        onFrame(cur, Buffer.concat(parts));
-      }
-    }
-  });
-  socket.on('error', () => {});
-  socket.on('close', () => (c.closed = true));
-  if (!read) socket.pause();
-  await new Promise((resolve, reject) => {
-    socket.once(secure ? 'secureConnect' : 'connect', resolve);
-    socket.once('error', reject);
-  });
-  c.send = (...buffers) => new Promise((resolve) => socket.write(Buffer.concat(buffers), () => resolve()));
-  c.resume = () => socket.resume();
-  c.stream = stream;
-  c.bodyOf = (id) => Buffer.concat(stream(id).body).toString('latin1');
-  c.field = (id, name) => stream(id).fields.find(([n]) => n === name)?.[1];
-  // The response on `id` is over: END_STREAM, or a reset.
-  c.done = (id, timeout = 5000) => waitFor(() => stream(id).ended || stream(id).rst >= 0, { timeout, message: `stream ${id} did not end` });
-  c.destroy = () => socket.destroy();
-  await c.send(
-    H2_PREFACE,
-    h2settings(settings),
-    connectionWindow ? h2frame(FT.WINDOW_UPDATE, 0, 0, u32(connectionWindow - 65535)) : Buffer.alloc(0)
-  );
-  return c;
 }
 
 describe('HTTP/2', () => {
@@ -1245,6 +1046,93 @@ describe('HTTP/2', () => {
       };
       assert.deepEqual({ ...seen[1], headers: pairs(seen[1].headers) }, { ...seen[0], headers: pairs(seen[0].headers) });
       assert.equal(seen[1].body, 'hello');
+    } finally {
+      server.close();
+    }
+  });
+
+  // RFC 9113 4.3.1: a client that makes its header table smaller than the 4,096
+  // bytes a server may count on is told, before the first field of the next
+  // block, what of it is used. nghttp2 - curl, Node - ends the connection of a
+  // server that says nothing (this one, up to 1.4.1).
+  it('a client may allow a header table of any size, and change its mind', T, async () => {
+    await withH2(
+      (ctx) => ctx.respond(200, ['content-type', 'text/plain', 'x-same', 'again and again'], ctx.path),
+      async ({ session, server }) => {
+        for (const headerTableSize of [0, 1, 100, 4095, 4096, 65536]) {
+          const client = http2.connect(`http://127.0.0.1:${server.port}`, { settings: { headerTableSize } });
+          const failed = [];
+          client.on('error', (err) => failed.push(err.message));
+          for (let i = 0; i < 4; i++) {
+            const res = await request(client, { ':path': `/${headerTableSize}/${i}` });
+            assert.equal(res.status, 200);
+            assert.equal(res.headers['x-same'], 'again and again');
+            assert.equal(res.body.toString(), `/${headerTableSize}/${i}`);
+          }
+          assert.deepEqual(failed, [], `a table of ${headerTableSize}`);
+          client.destroy();
+        }
+        // In the middle of a connection, with responses on their way.
+        for (const headerTableSize of [0, 4096, 10, 0, 65536, 4096]) {
+          const before = Promise.all([1, 2, 3].map((n) => request(session, { ':path': `/before-${n}` })));
+          await new Promise((resolve) => session.settings({ headerTableSize }, resolve));
+          for (const res of [...(await before), await request(session, { ':path': '/after' }), await request(session, { ':path': '/after' })]) {
+            assert.equal(res.headers['x-same'], 'again and again');
+          }
+        }
+      }
+    );
+  });
+
+  it('a header the client has been told is one byte from then on', T, async () => {
+    const id = { n: 0 };
+    const policy = `default-src 'self'; ${'img-src https://images.example; '.repeat(12).trim()}`;
+    const server = await startFixtureServer(
+      engine,
+      (ctx) => {
+        if (ctx.path === '/cookie') return ctx.respond(200, ['set-cookie', 'sid=the-same-each-time; HttpOnly', 'content-security-policy', policy], 'ok');
+        return ctx.respond(ctx.path === '/moved' ? 301 : 200, ['content-security-policy', policy, 'x-request-id', `request-${String(++id.n).padStart(4, '0')}`], 'ok');
+      },
+      { http2: true }
+    );
+    try {
+      const client = await rawH2(server.port, { keepBody: true });
+      const heads = [];
+      let stream = 1;
+      const get = async (path) => {
+        await client.send(h2get(stream, path));
+        await client.done(stream);
+        const st = client.stream(stream);
+        stream += 2;
+        return st;
+      };
+      const field = (st, name) => st.fields.find(([n]) => n === name)[1];
+      // (Three in the same second: the date is new to the client with each.)
+      const steady = async (path) => {
+        for (let last = '', same = 0; ; ) {
+          const st = await get(path);
+          assert.equal(field(st, 'content-security-policy'), policy);
+          assert.equal(field(st, 'x-request-id'), `request-${String(id.n).padStart(4, '0')}`);
+          heads.push(st.headBytes);
+          same = field(st, 'date') === last ? same + 1 : 1;
+          last = field(st, 'date');
+          if (same === 3) return st.headBytes;
+        }
+      };
+      await steady('/');
+      const bytes = await steady('/');
+      assert.ok(heads[0] > policy.length, 'spelled out the first time');
+      // :status, the policy, the date and the length, and the request id in full.
+      assert.equal(bytes, 4 + 'x-request-id'.length + 'request-0000'.length + 3, `${heads}`);
+      // (A status that is not in the static table, too.)
+      assert.equal(await steady('/moved'), bytes);
+      // A cookie is never put in a table, however often it comes.
+      for (let i = 0; i < 4; i++) {
+        const st = await get('/cookie');
+        assert.ok(st.headBytes > 'sid=the-same-each-time; HttpOnly'.length, 'the cookie is spelled out');
+      }
+      assert.ok(!client.hpack.table.some(([n]) => n === 'set-cookie'), 'and is in no table');
+      client.destroy();
     } finally {
       server.close();
     }

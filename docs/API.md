@@ -24,6 +24,8 @@ serve(callbacks: {
   // synchronously, before close() returns. capabilities.asyncNotify; the
   // MORO_ENGINE_NOTIFY=sync env var restores the pre-1.1.6 re-entrant delivery
   // for bisecting (probe().notify reports which mode is active).
+  onReadable?(reqId: number): void;    // 1.4.2: a gRPC call whose messages are taken as they
+                                       // come has more of them, or its end (see "gRPC")
 }, options?: {
   maxBodySize?: number;        // default 10MB; larger bodies 413 natively
   idleTimeoutMs?: number;      // default 120000; 0 disables (resets on any byte). Not applied
@@ -137,6 +139,23 @@ serve(callbacks: {
     maxFrameSize?: number;           // default 16384
     maxHeaderListSize?: number;      // default: maxHeadSize
     headerTableSize?: number;        // default 4096
+    // 1.4.2 (capabilities.grpc), all off unless set; see "HTTP/2 connections that last"
+    pingIntervalMs?: number;         // ask a client that has sent nothing for this long for a
+                                     // sign of life (PING), and close the connection
+    pingTimeoutMs?: number;          // when there is none for this long; default 20000
+    maxConnectionAgeMs?: number;     // tell a connection this old to open no more requests
+                                     // (GOAWAY), and close it when those it has are done,
+    maxConnectionAgeGraceMs?: number;// or after this long; default 0 = however long they take
+  };
+
+  // gRPC (1.4.2; feature-detect via probe().capabilities.grpc), over HTTP/2 and
+  // HTTP/3. Off by default. A POST whose content type is application/grpc is
+  // then a call: onRequest and onRequestBatch get 8 for its method index, and
+  // it is read and answered as "gRPC" says. Without it such a request is one
+  // like any other.
+  grpc?: boolean | {
+    maxMessageSize?: number;         // default 4 MiB. The longest message a client may send;
+                                     // for calls it takes the place of maxBodySize
   };
 
   // HTTP/3 (RFC 9114) over QUIC; 1.4.0, feature-detect via
@@ -242,6 +261,27 @@ end(reqId, chunk?: string | ArrayBuffer | Uint8Array | Buffer): void;
 
 isAborted(reqId): boolean;
 
+// end() with fields behind the body (RFC 9110 6.5), after `chunk` when one is given
+// (1.4.2, capabilities.trailers). `trailers` is a flat list like the headers of respond(), or the
+// id of a template made of one, whose status is then not used. When nothing of the response has
+// been sent, and there is no chunk, the fields are its head and its end at once: a 200 without a
+// body, in one header block. HTTP/1.1 has room for trailers behind a chunked body only: a response
+// with a Content-Length goes without them.
+endWithTrailers(reqId, trailers: string[] | number, chunk?: string | ArrayBuffer | Uint8Array | Buffer): void;
+// No response is coming, or no more of one (1.4.2, capabilities.grpc). `code` is an HTTP/2 error
+// code (RFC 9113 7), default 2, INTERNAL_ERROR; on HTTP/3 it is sent as its counterpart there, and
+// on HTTP/1.1 the connection is closed. The request is over: onAborted is not called for it.
+resetRequest(reqId, code?: number): void;
+
+// ---- gRPC (capabilities.grpc, 1.4.2; see "gRPC") ----
+getGrpcInbox(serverId): { info: Uint32Array, chunk: ArrayBuffer }; // where the next three put what a call has sent
+setGrpcStreaming(serverId, path: string, streamed?: boolean): void;  // hand calls of this method over with their head
+grpcOpen(reqId): number;                         // what has come of a call, and its header fields: offset in the chunk
+grpcRead(reqId): number;                         // what has come since
+grpcTake(serverId): ArrayBuffer | null;          // ...when it was too long for the chunk (-1)
+grpcRespond(reqId, headId: number, message, trailersId: number, compressed?: boolean): void; // a whole answer
+grpcWrite(reqId, message, compressed?: boolean): boolean;                                    // one message; as write()
+
 // ---- static routes (capabilities.staticRoutes) ----
 // A fixed response for one (method, path), answered entirely inside the engine:
 // no JS call, no routing, no per-request header building. Header block + body are
@@ -303,6 +343,9 @@ compress(body, encoding: 1 | 2): ArrayBuffer | undefined; // the bytes alone
 // gate option passing on instead of version-sniffing:
 //   { limits: boolean, tls: boolean, http2: boolean, wsDeflate: boolean,
 //     http3: boolean,           // 1.4.0: the http3 option can be used - with THIS binary (see "HTTP/3")
+//     trailers: boolean,        // 1.4.2: endWithTrailers()
+//     grpc: boolean,            // 1.4.2: the grpc option and what goes with it (see "gRPC"),
+//                               // resetRequest(), and the ping and age options of http2
 //     responseLimits: boolean,  // responseTimeoutMs / responseBackpressureLimit / maxUriSize parsed
 //     tlsPolicy: boolean,       // ssl.ciphers / ssl.ciphersuites / ssl.ecdhCurve parsed
 //     tlsReload: boolean,       // updateSsl(serverId, ssl) available
@@ -751,6 +794,135 @@ or `client_no_context_takeover`, or window bits outside 9..15 or written with
 a leading zero. The next offer in the list is then considered. Several
 `Sec-WebSocket-Extensions` lines are read as one list (RFC 6455 §9.1).
 
+## HTTP/2 connections that last
+
+**A header is sent once.** A response says much of what the one before it said:
+its content type, the security headers an application sets, the date. HTTP/2
+lets a server send such a field once and name it by a number from then on
+(HPACK, RFC 7541), and from 1.4.2 on the engine does: a field it has told a client is
+one byte in every later response on the connection. The header block of a small
+JSON answer is 4 bytes where it was 72, and with a dozen security headers in it
+17 where it was 727.
+
+- What is numbered: the headers of prepared responses, the `Date`, statuses,
+  a `Content-Length` that comes twice in a row, and of the headers given to
+  `respond()` and `writeHead()` those that have been seen before. A value that
+  never comes again (a request id) is never kept.
+- `Set-Cookie` never is, and is marked so that no proxy keeps it either.
+- A client that allows no table, or one smaller than the usual 4,096 bytes, gets
+  every field in full.
+
+**A client can be gone without a word**: a phone out of reach, a laptop that was
+shut. TCP tells a server nothing while it has nothing to send, so whatever such
+a client had open stays open: long polls, event streams, calls. With
+`pingIntervalMs` a client that has sent nothing for that long is asked for a
+sign of life, and one that gives none within `pingTimeoutMs` is closed. Every
+client answers by itself. (A connection with no request on it is asked only
+where `idleTimeoutMs` is 0: that ends it otherwise.) The question goes out at the first sweep after the
+time has passed (a sweep comes every half of the shortest timeout, between a
+quarter of a second and four seconds).
+
+**A connection can be too old**: behind a load balancer that spreads
+connections, those that last stay where they were made, and a server added
+later gets none of them. With `maxConnectionAgeMs` a connection of that age is
+told to open no more requests (GOAWAY). What it has is served to the end, or for
+`maxConnectionAgeGraceMs`, and the client opens another.
+
+## gRPC
+
+With `grpc: true` a server takes gRPC calls beside its other requests, on the
+same port: over HTTP/2, in cleartext or TLS, and over HTTP/3. The engine does
+what is the same for every service - tells calls from requests, puts messages
+together and cuts them apart, holds clients to a length, reads the deadline,
+sends trailers - and knows nothing of services, Protocol Buffers or what a
+status means: that is for what is built on it.
+
+```js
+const id = engine.serve({
+  onRequest(reqId, method, path) {
+    if (method === 8) return call(reqId, path);
+    // ...any other request
+  },
+  onReadable(reqId) { more(reqId); },      // only for methods given to setGrpcStreaming()
+  onAborted(reqId) {}, onWritable(reqId) {},
+}, { http2: true, grpc: { maxMessageSize: 4 * 1024 * 1024 } });
+
+let { info, chunk } = engine.getGrpcInbox(id);
+const HEAD = engine.prepareResponse(id, 200, ['content-type', 'application/grpc']);
+const OK = engine.prepareResponse(id, 200, ['grpc-status', '0']);
+
+function call(reqId, path) {
+  let at = engine.grpcOpen(reqId);
+  if (at === -3) {                         // the chunk is full: nothing was taken
+    chunk = engine.getGrpcInbox(id).chunk;
+    at = engine.grpcOpen(reqId);
+  }
+  if (at === -2) return;                   // the client is gone
+  const [size, head] = info;
+  if (size === 0) return engine.endWithTrailers(reqId, ['content-type', 'application/grpc', 'grpc-status', '13']); // no message
+  const bytes = at === -1 ? Buffer.from(engine.grpcTake(id)) : Buffer.from(chunk, at, size + head);
+  // bytes[0] says whether the message is compressed, the four behind it how long it is
+  const answer = methods.get(path)?.(bytes.subarray(5, size));
+  if (answer) engine.grpcRespond(reqId, HEAD, answer, OK);
+  else engine.endWithTrailers(reqId, ['content-type', 'application/grpc', 'grpc-status', '12']);
+}
+```
+
+**What is a call.** A POST with the content type `application/grpc`, alone or with
+something behind it (`application/grpc+proto`). `application/grpc-web` is another
+protocol and a request like any other, and so is every POST over HTTP/1.1.
+
+**What it brings** is copied into a chunk of 32 KB that JavaScript reads from:
+an `ArrayBuffer` for each message would cost more than all the rest of a call.
+`grpcOpen()` returns where, and `info` says what is there:
+
+| `info` | |
+| --- | --- |
+| 0 | bytes of messages: whole ones, each behind its prefix of five bytes. 0: there is none, and nothing of one at the offset |
+| 1 | bytes of header text behind them: `name:value\n` for each field, and before those `:peer`, the client's address and port. Only from `grpcOpen()` |
+| 2 | 1: there will be no more messages; 2: the call has a deadline; 4: it has one that is not valid; 8: its last message ended half-way. Added up |
+| 3 | the time it has left, in milliseconds, counted from when its head arrived. This and the next two only from `grpcOpen()` |
+| 4 | the compression its messages are in: 0 none, 1 gzip, 2 deflate, 3 another |
+| 5 | those the client takes: 1 gzip, 2 deflate, added up |
+| 6 | the length of a message that was longer than `maxMessageSize`, or 0 |
+
+A chunk is written once: a view of it stays what it was, for as long as it is
+kept. (It keeps the whole chunk alive. Copy a few bytes that are to be kept for
+long.) Messages of more than 4 KB are not copied: `grpcOpen()` returns -1, and
+`grpcTake()` hands over a buffer with the same content.
+
+**Methods that take a stream of messages.** Every call is handed over when it is
+complete, except those of a method that `setGrpcStreaming()` has named: they are
+handed over with their head. `onReadable` says that there are messages where the
+handler had taken all, or that there will be no more, and `grpcRead()` takes
+what there is. A handler that is not ready for more does not ask, and the client
+is stopped by flow control once the stream's window (`initialWindowSize`) is
+full; other calls on its connection go on. A message longer than the window is
+received all the same. `setGrpcStreaming(id, '*')` is for every method that is not
+named, `setGrpcStreaming(id, path, false)` for one that takes a single message: a
+call of a method that does not exist can then be answered at once, where its
+client is waiting for that before it ends its side. The call can be open for as long as both sides like; a
+message that has begun has `requestTimeoutMs` to be complete, or the call is
+reset and `onAborted` follows.
+
+**The answer** of a method with one message is one call, `grpcRespond()`: the
+head, the message behind its prefix, the trailers. For several messages it is
+`writeHeadPrepared()` or `writeHead()`, `grpcWrite()` for each - false means wait
+for `onWritable`, as with `write()` - and `endWithTrailers()`. A call that fails
+before anything was sent is answered with `endWithTrailers()` alone, which is
+one header block and the form that gRPC's retry policies look for. The head of
+an answer has the fields it is given and no `Date` of the engine's: clients show
+their application every field as metadata, and gRPC's own servers send none.
+
+**A message that is too long** is refused by its prefix, before it is received:
+the client gets the status RESOURCE_EXHAUSTED (8), and nothing reaches the
+handler. In a stream of messages the ones before it are handed over, and then
+`info[6]` says how long it would have been: the answer is the handler's.
+
+What it costs, on one thread of an M2 Ultra under Linux, a call of a few bytes
+each way: 0.9 us of CPU from the socket to the socket, about as much as an HTTP/2
+GET.
+
 ## HTTP/3
 
 `http3: true` serves HTTP/3 (RFC 9114) beside HTTP/1.1 and, with `http2`,
@@ -795,7 +967,7 @@ a self-signed one of `localhost` included; `curl --http3-only -k` does.
 
 | | over QUIC |
 | --- | --- |
-| `idleTimeoutMs` | the idle timeout the server announces; a client may announce a shorter one |
+| `idleTimeoutMs` | the idle timeout the server announces; a client may announce a shorter one. As over TCP, a connection is not idle while a handler holds one of its requests (since 1.4.2): its client is asked for a sign of life in time |
 | `requestTimeoutMs` | for the handshake (ten seconds at the most), and then for each request by itself: one that is not whole by then is answered 408 and no longer read, and the connection goes on - if the client then ends the request, as it is told to, within as long again |
 | `responseTimeoutMs` | how long a client may leave everything it is owed unacknowledged |
 | `maxHeadSize`, `maxHeaders`, `maxUriSize`, `maxBodySize` | as on HTTP/1: 431, 414, 413, on the stream |

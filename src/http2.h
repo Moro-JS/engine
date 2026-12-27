@@ -25,6 +25,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstdint>
@@ -36,8 +37,11 @@
 #include <vector>
 
 #include "flat_map.h"
+#include "grpc.h"
+#include "hpack_encoder.h"
 #include "hpack_tables.h"
 #include "http_parser.h"
+#include "intake.h"
 #include "request_head.h"
 
 namespace moro {
@@ -405,130 +409,25 @@ class HpackDecoder {
 };
 
 // ---------------------------------------------------------------------------
-// HPACK: the encoder
-// ---------------------------------------------------------------------------
-//
-// Stateless on purpose: every field is a static-table index or a literal that
-// is not added to the dynamic table. The dynamic table would save a few bytes
-// per response on a connection, at the price of a table per connection and of
-// header blocks that can no longer be prepared once and replayed on every
-// connection - which is what a response template is here (Server), and what
-// makes a templated reply one append. Nothing is Huffman-coded either: the
-// bytes saved are not worth a table lookup per character on the way out.
-
-// The static-table index of a response header name (lowercase), 0 when it
-// has none. Only names a server sends are listed.
-inline uint32_t staticNameIndex(std::string_view name) {
-  // By length first: a name the table does not have - most of what an
-  // application adds - is turned away on one comparison.
-  const auto is = [name](std::string_view known) {
-    return memcmp(name.data(), known.data(), known.size()) == 0;
-  };
-  switch (name.size()) {
-    case 3: return is("age") ? 21 : 0;
-    case 4: return is("etag") ? 34 : is("date") ? 33 : is("link") ? 45 : is("vary") ? 59 : 0;
-    case 5: return is("allow") ? 22 : 0;
-    case 6: return is("server") ? 54 : 0;
-    case 7: return is("expires") ? 36 : 0;
-    case 8: return is("location") ? 46 : 0;
-    case 10: return is("set-cookie") ? 55 : 0;
-    case 11: return is("retry-after") ? 53 : 0;
-    case 12: return is("content-type") ? 31 : 0;
-    case 13:
-      return is("cache-control") ? 24
-             : is("accept-ranges") ? 18
-             : is("content-range") ? 30
-             : is("last-modified") ? 44
-             : 0;
-    case 14: return is("content-length") ? 28 : 0;
-    case 16:
-      return is("content-encoding") ? 26
-             : is("content-language") ? 27
-             : is("content-location") ? 29
-             : is("www-authenticate") ? 61
-             : 0;
-    case 19: return is("content-disposition") ? 25 : 0;
-    case 25: return is("strict-transport-security") ? 56 : 0;
-    case 27: return is("access-control-allow-origin") ? 20 : 0;
-    default: return 0;
-  }
-}
-
-// An HPACK integer (RFC 7541 5.1) written at `w`: at most six bytes for a
-// 32-bit value. Returns the end.
-inline char* putInt(char* w, int prefixBits, uint8_t high, uint32_t value) {
-  const uint32_t mask = (1u << prefixBits) - 1;
-  if (value < mask) {
-    *w++ = static_cast<char>(high | value);
-    return w;
-  }
-  *w++ = static_cast<char>(high | mask);
-  value -= mask;
-  while (value >= 128) {
-    *w++ = static_cast<char>((value & 0x7f) | 0x80);
-    value >>= 7;
-  }
-  *w++ = static_cast<char>(value);
-  return w;
-}
-
-// One header field as a literal that is not indexed (RFC 7541 6.2.2), or one
-// that must never be (6.2.3) when `sensitive`: a credential an intermediary
-// re-encoding the block must not put in a table either.
-inline void encodeField(std::string& out, std::string_view lowerName, std::string_view value,
-                        bool sensitive = false) {
-  const uint8_t kind = sensitive ? 0x10 : 0x00;
-  const uint32_t index = staticNameIndex(lowerName);
-  // The bytes around the strings are put together first and appended in one
-  // piece, not a byte at a time.
-  char pre[16];
-  char* w = pre;
-  if (index != 0) {
-    w = putInt(w, 4, kind, index);
-  } else {
-    *w++ = static_cast<char>(kind);
-    w = putInt(w, 7, 0, static_cast<uint32_t>(lowerName.size()));
-    out.append(pre, static_cast<size_t>(w - pre));
-    out.append(lowerName);
-    w = pre;
-  }
-  w = putInt(w, 7, 0, static_cast<uint32_t>(value.size()));
-  out.append(pre, static_cast<size_t>(w - pre));
-  out.append(value);
-}
-
-inline void encodeStatus(std::string& out, int status) {
-  switch (status) {
-    case 200: out.push_back(static_cast<char>(0x88)); return;
-    case 204: out.push_back(static_cast<char>(0x89)); return;
-    case 206: out.push_back(static_cast<char>(0x8a)); return;
-    case 304: out.push_back(static_cast<char>(0x8b)); return;
-    case 400: out.push_back(static_cast<char>(0x8c)); return;
-    case 404: out.push_back(static_cast<char>(0x8d)); return;
-    case 500: out.push_back(static_cast<char>(0x8e)); return;
-    default: break;
-  }
-  if (status < 100 || status > 999) status = 500;
-  out.push_back(static_cast<char>(0x08));  // literal, name = index 8 (":status")
-  out.push_back(static_cast<char>(0x03));
-  out.push_back(static_cast<char>('0' + status / 100));
-  out.push_back(static_cast<char>('0' + (status / 10) % 10));
-  out.push_back(static_cast<char>('0' + status % 10));
-}
-
-// ---------------------------------------------------------------------------
 // Frames
 // ---------------------------------------------------------------------------
 
+inline void putFrameHeader(char* h, size_t length, uint8_t type, uint8_t flags, uint32_t streamId) {
+  h[0] = static_cast<char>((length >> 16) & 0xff);
+  h[1] = static_cast<char>((length >> 8) & 0xff);
+  h[2] = static_cast<char>(length & 0xff);
+  h[3] = static_cast<char>(type);
+  h[4] = static_cast<char>(flags);
+  h[5] = static_cast<char>((streamId >> 24) & 0x7f);
+  h[6] = static_cast<char>((streamId >> 16) & 0xff);
+  h[7] = static_cast<char>((streamId >> 8) & 0xff);
+  h[8] = static_cast<char>(streamId & 0xff);
+}
+
 inline void appendFrameHeader(std::string& out, size_t length, uint8_t type, uint8_t flags,
                               uint32_t streamId) {
-  const char h[9] = {
-      static_cast<char>((length >> 16) & 0xff), static_cast<char>((length >> 8) & 0xff),
-      static_cast<char>(length & 0xff),         static_cast<char>(type),
-      static_cast<char>(flags),                 static_cast<char>((streamId >> 24) & 0x7f),
-      static_cast<char>((streamId >> 16) & 0xff), static_cast<char>((streamId >> 8) & 0xff),
-      static_cast<char>(streamId & 0xff),
-  };
+  char h[9];
+  putFrameHeader(h, length, type, flags, streamId);
   out.append(h, 9);
 }
 
@@ -557,6 +456,9 @@ struct Settings : HeadLimits {
   // The connection-level receive window, raised from the protocol's 65,535
   // with a WINDOW_UPDATE right after the SETTINGS.
   uint32_t connectionWindow = 8u << 20;
+  // Requests with a gRPC content type are calls (grpc.h): no message of one
+  // may be longer than this. 0: they are requests like any other.
+  size_t grpcMaxMessage = 0;
 };
 
 // One stream, and the request on it: assembled here and taken by the host at
@@ -567,10 +469,22 @@ struct StreamState {
   int64_t sendWindow = 0;     // what the peer will take on this stream
   int64_t recvWindow = 0;     // what we have told the peer it may send
   uint32_t recvUnacked = 0;   // received and not yet given back
+  uint64_t since = 0;         // when the peer opened it
   bool remoteClosed = false;  // END_STREAM received: the request is whole
   bool localClosed = false;   // END_STREAM (or a reset) sent
   bool dispatched = false;    // handed to the host
   bool wantDrain = false;     // the host was told to wait for onWritable
+  bool arriving = false;      // has a body to come, and is counted for it (Session::turns_)
+  bool call = false;          // gRPC (Settings::grpcMaxMessage)
+  // A call whose messages the host takes as they come: it was given the
+  // request when its head was in, and `body` is what has arrived since and
+  // has not been taken (Session::take). `whole` bytes of that are complete
+  // messages.
+  bool streamed = false;
+  size_t whole = 0;
+  uint32_t tooLong = 0;       // ...the length of a message that was not taken for it: nothing more is
+  uint64_t begun = 0;         // ...and when the one that is not whole yet began to come (0: there is none)
+  uint64_t received = 0;      // ...and how much of it there has been in all, taken or not
   // Of a request that is still arriving, counted by the session (memory()):
   // the capacity of `body`, and the storage its head decoded to.
   size_t bodyHeld = 0;
@@ -586,6 +500,9 @@ struct Stream : StreamState, RequestHead {
   size_t pendingOff = 0;
   bool pendingEnd = false;
   bool blocked = false;
+  // The trailers that end the response, waiting behind `pending`: fields
+  // spelled out (encodeField), since other blocks go out before them.
+  std::string trailers;
 
   // The host's own object for the request, while it holds one.
   void* user = nullptr;
@@ -605,14 +522,19 @@ struct Host {
   // A stream the host was told to wait on (sendData reported bytes held back
   // and the host set st.wantDrain) has room again.
   void (*writable)(void* user, void* held) = nullptr;
+  // Whether the host takes the messages of this call as they come (`st` has
+  // its head and nothing else yet), and that there are some where it had taken
+  // all there were, or that there will be no more. Only with grpcMaxMessage.
+  bool (*streams)(void* user, const Stream& st) = nullptr;
+  void (*readable)(void* user, void* held) = nullptr;
 };
 
 class Session {
  public:
-  Session(const Settings& local, Host host) : local_(local), host_(host), head_(local_), streams_(16) {
+  Session(const Settings& local, Host host)
+      : local_(local), host_(host), head_(headLimits(local_)), turns_(local_.initialWindowSize, maxBuffered(), longestBody()), streams_(16) {
     hpack_.setMaxTableSize(local_.headerTableSize);
     connRecvWindow_ = kDefaultWindow;
-    calm_ = kCalmBurst;
   }
   ~Session() {
     streams_.forEach([](uint32_t, Stream* st) { delete st; });
@@ -624,9 +546,14 @@ class Session {
   // Frames to put on the wire. The host writes and clears it.
   std::string& out() { return out_; }
 
+  // What the header blocks of the responses are written with. A block made
+  // with it is to be sent (sendHeaders) before the next one is begun.
+  Encoder& encoder() { return enc_; }
+
   // The server's half of the connection preface: SETTINGS, and the window
   // update that opens the connection-level window.
-  void start() {
+  void start(uint64_t nowMs = 0) {
+    begunAt_ = heardAt_ = nowMs;
     std::string s;
     auto add = [&s](uint16_t id, uint32_t v) {
       s.push_back(static_cast<char>(id >> 8));
@@ -658,6 +585,8 @@ class Session {
   // The host's: how many responses of this connection have said that the
   // server can be had over HTTP/3 as well.
   uint8_t advertised = 0;
+  // ...and the client's address as text, once it has been asked for.
+  std::string peer;
   // Response bytes held back by the peer's flow-control windows, on every
   // stream: what it is owed and has not let the server send.
   size_t heldBytes() const {
@@ -700,12 +629,16 @@ class Session {
   // set aside for their bodies), and by content, input kept unread and a
   // header block still arriving.
   size_t arriving() const { return reserved_ + heads_ + (in_.size() - inOff_) + hbuf_.size(); }
+  // ...and of the bodies, by content, what is for the peer to complete: a
+  // message the host has been told of and has not taken is not in it.
+  size_t unfinished() const { return buffered_; }
 
   // Bytes from the peer. `nowMs` is any monotonic clock; it paces the budget
   // for frames that cost the server work and the peer nothing.
   void feed(const char* data, size_t len, uint64_t nowMs) {
     if (dead_) return;
     now_ = nowMs;
+    if (len != 0) heardAt_ = nowMs;
     size_t off = 0;  // how much of `data` has been taken
     for (;;) {
       // Input kept from earlier reads comes first (joinKept); once there is
@@ -761,6 +694,7 @@ class Session {
   // endStream the host must not touch `st` again unless bytes are held back.
   size_t sendData(Stream& st, const char* data, size_t len, bool endStream) {
     if (st.localClosed) return 0;
+    if (len != 0) calm_.wrote();
     if (!st.pending.empty() || st.pendingEnd) {  // order: behind what is already waiting
       st.pending.append(data, len);
       st.pendingEnd = st.pendingEnd || endStream;
@@ -783,6 +717,70 @@ class Session {
     }
     return st.pending.size();
   }
+
+  // Whether bytes of the response are waiting on a window: what ends it has to
+  // wait behind them (sendTrailers).
+  static bool waits(const Stream& st) { return !st.pending.empty() || st.pendingEnd; }
+
+  // One message of a call, with its prefix. As sendData, which it is where the
+  // windows or the frame size are in the way of sending it in one piece.
+  size_t sendMessage(Stream& st, bool compressed, const char* data, size_t len) {
+    if (st.localClosed) return 0;
+    const size_t size = grpc::kPrefix + len;
+    const int64_t allow = std::min<int64_t>(st.sendWindow, connSendWindow_);
+    if (!waits(st) && size <= peerMaxFrame_ && static_cast<int64_t>(size) <= allow) [[likely]] {
+      char head[9 + grpc::kPrefix];
+      putFrameHeader(head, size, kData, 0, st.id);
+      grpc::putPrefix(head + 9, compressed, static_cast<uint32_t>(len));
+      out_.append(head, sizeof(head));
+      out_.append(data, len);
+      calm_.wrote();
+      st.sendWindow -= static_cast<int64_t>(size);
+      connSendWindow_ -= static_cast<int64_t>(size);
+      return 0;
+    }
+    char prefix[grpc::kPrefix];
+    grpc::putPrefix(prefix, compressed, static_cast<uint32_t>(len));
+    const size_t held = sendData(st, prefix, sizeof(prefix), /*endStream=*/false);
+    return len != 0 ? sendData(st, data, len, /*endStream=*/false) : held;
+  }
+
+  // The end of a response that has trailers. `block` is a complete header
+  // block: made with encoder() where nothing waits, and of fields spelled out
+  // where something does (waits). After the call the host must not touch `st`
+  // again unless something does.
+  void sendTrailers(Stream& st, std::string_view block) {
+    if (st.localClosed) return;
+    if (!waits(st)) return sendHeaders(st, block, /*endStream=*/true);
+    st.trailers.assign(block);
+    st.pendingEnd = true;
+    moved_ = true;
+  }
+
+  // What a streamed call has sent, complete messages only, for the host to
+  // keep: `out` gets them (and gives its storage in exchange). The peer may
+  // send as much again.
+  void take(Stream& st, std::string& out) {
+    out.clear();
+    if (st.whole == 0) return;
+    const size_t n = st.whole;
+    if (n == st.body.size()) {
+      out.swap(st.body);
+      st.body.clear();
+    } else {
+      out.assign(st.body, 0, n);
+      st.body.erase(0, n);
+    }
+    st.whole = 0;
+    untaken_ -= n;
+    countBody(st);
+    creditStreamed(st);
+    creditConnection(/*shed=*/false);
+  }
+  // Whether that was the last of it: the peer has ended its side.
+  static bool drained(const Stream& st) { return st.remoteClosed && st.whole == 0; }
+  // ...in the middle of a message.
+  static bool truncated(const Stream& st) { return st.remoteClosed && st.body.size() != st.whole; }
 
   // The host keeps the request past dispatch(): `held` comes back in
   // aborted() and writable(), and the stream counts as held until release().
@@ -807,6 +805,7 @@ class Session {
     const uint32_t id = st.id;
     sendRst(id, code);
     drop(st);
+    creditConnection(/*shed=*/false);
   }
 
   // The host's object of every stream it holds.
@@ -836,6 +835,29 @@ class Session {
   size_t inputHeld() const { return in_.size() - inOff_; }
   const Settings& settings() const { return local_; }
 
+  // Calls of which one message has been arriving for longer than `budgetMs`,
+  // however steadily, are given up, and the host is told: a message is to a
+  // call that is open for as long as it likes what a request is otherwise. (Not
+  // while it is the client that waits, for the application to take what is in
+  // front of it or for others to have had their turn; given more of its
+  // window, it has the whole of the time again.)
+  void expire(uint64_t nowMs, uint64_t budgetMs) {
+    if (dead_ || held_ == 0 || buffered_ == 0) return;
+    now_ = std::max(now_, nowMs);
+    std::vector<uint32_t> late;
+    streams_.forEach([&](uint32_t id, Stream* st) {
+      if (st->streamed && st->begun != 0 && now_ - st->begun > budgetMs && st->recvWindow > 0 && connRecvWindow_ > 0) late.push_back(id);
+    });
+    for (const uint32_t id : late) {
+      Stream* st = find(id);
+      if (st == nullptr) continue;
+      sendRst(id, kCancel);
+      abortHeld(*st);
+      drop(*st);
+      creditConnection();
+    }
+  }
+
   // The server is closing the connection with requests on it: each stream
   // still open is reset (the response it was owed will not come), then
   // GOAWAY. The host is not called back - it is the one closing.
@@ -848,14 +870,41 @@ class Session {
     goaway(kNoError);
   }
 
+  // Signs of life: when the session began, when the peer was last heard of,
+  // and when it was last asked (0: never). Anything it sends after that will
+  // do for an answer; what is asked with is not looked at when it comes back.
+  uint64_t begunAt() const { return begunAt_; }
+  uint64_t heardAt() const { return heardAt_; }
+  uint64_t pinged() const { return pinged_; }
+  void ping(uint64_t nowMs) {
+    if (dead_) return;
+    pinged_ = std::max<uint64_t>(nowMs, heardAt_ + 1);
+    appendFrameHeader(out_, 8, kPing, 0, 0);
+    out_.append("alive?\0\0", 8);
+  }
+
   // Tell the peer to open no more streams (a graceful shutdown): what is in
   // flight completes, anything newer is not processed.
   void goaway(uint32_t code = kNoError) {
-    if (goawaySent_) return;
-    goawaySent_ = true;
-    appendFrameHeader(out_, 8, kGoaway, 0, 0);
-    appendU32(out_, lastStreamId_);
-    appendU32(out_, code);
+    if (!goawaySent_) sendGoaway(code);
+  }
+
+  // Streams that were not given more of their window while others had theirs
+  // (Turns) are looked at again: for a host that comes by now and then, since a
+  // stream whose turn it is can fall silent, and with it the connection. The
+  // host may be told of requests that are given up (aborted). True when there is
+  // something to send.
+  bool waitsForTurn() const { return turns_.waiting() || shedDue_; }
+  bool turn(uint64_t nowMs) {
+    if (dead_) return false;
+    now_ = std::max(now_, nowMs);
+    const size_t had = out_.size();
+    if (turns_.again(/*late=*/true)) creditWaiting();
+    if (shedDue_) {
+      shedDue_ = false;
+      creditConnection();
+    }
+    return out_.size() != had;
   }
 
  private:
@@ -1004,7 +1053,7 @@ class Session {
       return;
     }
     if (len % 6 != 0) return connectionError(kFrameSizeError);
-    if (settingsSeen_ && !calm(kCostControl)) return;
+    if (settingsSeen_ && !calm(Calm::kCostControl)) return;
     settingsSeen_ = true;
     // SETTINGS_INITIAL_WINDOW_SIZE moves every stream's window. A frame may
     // carry it thousands of times; the streams are visited once, after the
@@ -1030,8 +1079,11 @@ class Session {
             return connectionError(kProtocolError);
           peerMaxFrame_ = value;
           break;
+        case kSettingHeaderTableSize:
+          enc_.peerTable(value);
+          break;
         default:
-          break;  // header table size (our encoder uses none), the advisory ones, unknown ones
+          break;  // the advisory ones, unknown ones
       }
     }
     if (windowSet) {
@@ -1053,7 +1105,7 @@ class Session {
     if (id != 0) return connectionError(kProtocolError);
     if (len != 8) return connectionError(kFrameSizeError);
     if (flags & kFlagAck) return;
-    if (!calm(kCostControl)) return;
+    if (!calm_.ping(opened(), sentBytes(), now_)) return connectionError(kEnhanceYourCalm);
     appendFrameHeader(out_, 8, kPing, kFlagAck, 0);
     out_.append(reinterpret_cast<const char*>(p), 8);
   }
@@ -1069,7 +1121,7 @@ class Session {
   void onWindowUpdate(uint32_t id, const uint8_t* p, uint32_t len) {
     if (len != 4) return connectionError(kFrameSizeError);
     const uint32_t inc = readU32(p) & 0x7fffffffu;
-    if (!windowUpdateAllowed()) return;
+    if (!calm_.windowUpdate(opened(), sentBytes(), now_)) return connectionError(kEnhanceYourCalm);
     if (id == 0) {
       if (inc == 0) return connectionError(kProtocolError);
       connSendWindow_ += inc;
@@ -1095,38 +1147,26 @@ class Session {
     }
   }
 
-  // WINDOW_UPDATE frames cost the peer nothing, and the server the work of
-  // going to the streams that wait. A client sends them as it takes in what
-  // it was sent and as it opens streams, so that many are free: two for each
-  // stream it has opened, one for each kWindowUpdateBytes of DATA it has been
-  // sent, and a few on top. One past that draws on the budget every frame of
-  // that kind draws on (calm). False: the budget is spent and the connection
-  // has been told so.
-  bool windowUpdateAllowed() {
-    const uint64_t sent = static_cast<uint64_t>(connGranted_ - connSendWindow_);
-    const uint64_t allowed = kWindowUpdateFree + lastStreamId_ + 1 + sent / kWindowUpdateBytes;
-    if (windowUpdates_ < allowed) {
-      windowUpdates_++;
-      return true;
-    }
-    return calm(kCostControl);
-  }
+  // What the peer has had of the server (Calm): the streams it has opened, and
+  // the DATA bytes it was sent.
+  uint64_t opened() const { return (uint64_t{lastStreamId_} + 1) / 2; }
+  uint64_t sentBytes() const { return static_cast<uint64_t>(connGranted_ - connSendWindow_); }
 
   void onPriority(uint32_t id, const uint8_t* p, uint32_t len) {
     if (id == 0) return connectionError(kProtocolError);
     if (len != 5) return streamError(id, kFrameSizeError);
     if ((readU32(p) & 0x7fffffffu) == id) return streamError(id, kProtocolError);  // depends on itself
-    calm(kCostControl);  // otherwise ignored (5.3.2)
+    calm(Calm::kCostControl);  // otherwise ignored (5.3.2)
   }
 
   void onRstStream(uint32_t id, const uint8_t* /*p*/, uint32_t len) {
     if (id == 0) return connectionError(kProtocolError);
     if (len != 4) return connectionError(kFrameSizeError);
     if (isIdle(id)) return connectionError(kProtocolError);
+    Stream* st = find(id);
     // Opening streams only to reset them costs the peer two frames and the
     // server a request's worth of work each (CVE-2023-44487).
-    if (!calm(kCostReset)) return;
-    Stream* st = find(id);
+    if (!(st != nullptr ? calm_.gaveUp(st->since, now_) : calm_.resetLate(opened(), now_))) return connectionError(kEnhanceYourCalm);
     if (!st) return;
     abortHeld(*st);
     drop(*st);
@@ -1203,6 +1243,7 @@ class Session {
         return connectionError(kCompressionError);
       if (st->remoteClosed) return streamError(id, kStreamClosed);
       if (!endStream || pseudo) return streamError(id, kProtocolError);  // 8.1
+      if (st->streamed) return streamedMore(*st, /*endStream=*/true);
       given(*st);
       return endOfRequest(*st);
     }
@@ -1239,10 +1280,23 @@ class Session {
       if (verdict == HeadReader::kMalformedHead) return streamError(id, kProtocolError);
       return refuse(*st, verdict, endStream);
     }
+    if (local_.grpcMaxMessage != 0 && grpc::isCall(st->method, st->headers)) {
+      st->call = true;
+      if (host_.streams != nullptr && host_.streams(host_.user, *st)) {
+        if (endStream && st->declared > 0) return streamError(id, kProtocolError);  // 8.1.1
+        return streamedBegin(*st, endStream);
+      }
+    }
+    // (With calls about, the limit is not one for all: headLimits.)
+    if (local_.grpcMaxMessage != 0 && st->declared > 0 && static_cast<uint64_t>(st->declared) > bodyLimit(*st)) {
+      return refuseBody(*st, static_cast<uint64_t>(st->declared) - std::min<uint64_t>(st->declared, st->call ? grpc::kPrefix : 0), endStream);
+    }
 
     if (endStream) return endOfRequest(*st);
+    begins(*st);
     if (st->expectContinue) {  // the client is waiting to be told to send the body
       std::string block;
+      enc_.begin(block);
       encodeStatus(block, 100);
       appendFrameHeader(out_, block.size(), kHeaders, kFlagEndHeaders, id);
       out_.append(block);
@@ -1310,7 +1364,7 @@ class Session {
     const bool endStream = (flags & kFlagEndStream) != 0;
     // A frame that carries nothing, on a stream in any state (one that is
     // closed is answered with a reset each time).
-    if (n == 0 && !endStream && !calm(kCostControl)) return nullptr;
+    if (n == 0 && !endStream && !calm(Calm::kCostControl)) return nullptr;
 
     Stream* st = find(id);
     if (st == nullptr || st->remoteClosed) {
@@ -1330,8 +1384,19 @@ class Session {
       streamError(id, kFlowControlError);
       return nullptr;
     }
-    if (st->body.size() + n > local_.maxBodySize) {
-      refuse(*st, 413, endStream);
+    if (st->streamed) {
+      if (st->tooLong == 0) return st;
+      // Nothing more of it is wanted, and the host knows: read past.
+      st->received += n;
+      if (endStream) {
+        st->remoteClosed = true;
+        ends(*st);
+      }
+      creditConnection();
+      return nullptr;
+    }
+    if (st->body.size() + n > bodyLimit(*st)) {
+      refuseBody(*st, st->body.size() + n - (st->call ? grpc::kPrefix : 0), endStream);
       creditConnection();  // after the stream's buffer is released
       return nullptr;
     }
@@ -1351,11 +1416,12 @@ class Session {
     // commits at allocation.
     const size_t need = st.body.size() + n;
     if (need > st.body.capacity() ||
-        (st.declared > 0 && static_cast<size_t>(st.declared) > st.body.capacity() &&
+        (st.declared > 0 && !st.streamed && static_cast<size_t>(st.declared) > st.body.capacity() &&
          need >= static_cast<size_t>(st.declared) / kReserveShare)) {
       roomFor(st, need);
     }
     st.body.append(reinterpret_cast<const char*>(p), n);
+    st.received += n;
     buffered_ += n;
   }
 
@@ -1373,16 +1439,22 @@ class Session {
   // cover room reserved ahead of them, and forty-eight streams that each
   // declared the body limit and sent a sixteenth of it had 480 MiB reserved
   // for 30 MiB sent. Past the bound a body grows with what arrives.
+  //
+  // (A power of two above what there is, not above twice that: an allocator
+  // that rounds up gives a little more than it is asked for, and twice a
+  // little more than a megabyte is above two.) The message of a call says how
+  // long it will be, and that is taken as a declared length is.
   MORO_NOINLINE void roomFor(Stream& st, size_t need) {
     const size_t cap = st.body.capacity();
-    size_t target = need > cap && need >= kMinFrameSize ? std::bit_ceil(std::max(need, 2 * cap)) : 0;
-    if (st.declared > 0) {
-      const size_t declared = static_cast<size_t>(st.declared);
-      if (declared >= need && declared <= local_.maxBodySize && need >= declared / kReserveShare &&
-          reserved_ - st.bodyHeld + declared <= maxBuffered()) {
-        target = declared;
-      }
+    size_t target = need > cap && need >= kMinFrameSize ? std::bit_ceil(std::max(need, cap + 1)) : 0;
+    size_t whole = 0;  // how much there will be of it
+    if (st.call && st.body.size() - st.whole >= grpc::kPrefix) {
+      const size_t length = grpc::messageLength(st.body.data() + st.whole);
+      if (length <= local_.grpcMaxMessage) whole = st.whole + grpc::kPrefix + length;
+    } else if (st.declared > 0 && !st.streamed && static_cast<uint64_t>(st.declared) <= bodyLimit(st)) {
+      whole = static_cast<size_t>(st.declared);
     }
+    if (whole >= need && need >= whole / kReserveShare && reserved_ - st.bodyHeld + whole <= maxBuffered()) target = whole;
     if (target > cap) st.body.reserve(target);
     countBody(st);
   }
@@ -1395,6 +1467,18 @@ class Session {
   // The frame's payload is all in.
   MORO_ALWAYS_INLINE void dataTail(Stream& st, uint32_t len, bool endStream) {
     st.recvUnacked += len;
+    turns_.came(st.id, len, now_);
+    if (st.call) [[unlikely]] {
+      if (st.streamed) return streamedMore(st, endStream);
+      // The message of a call says how long it will be: one that is too long
+      // is not waited for.
+      if (!endStream && st.body.size() >= grpc::kPrefix) {
+        if (const uint32_t length = grpc::messageLength(st.body.data()); length > local_.grpcMaxMessage) {
+          refuseBody(st, length, endStream);
+          return creditConnection();
+        }
+      }
+    }
     creditStream(st, endStream);
     if (endStream) {
       given(st);
@@ -1436,23 +1520,114 @@ class Session {
     return take;
   }
 
+  // ---- calls whose messages the host takes as they come ----
+
+  // The head of one is in: the host has it now, and what follows is taken by
+  // it (take) as it says it has room, by way of the window.
+  MORO_NOINLINE void streamedBegin(Stream& st, bool endStream) {
+    st.streamed = true;
+    st.dispatched = true;
+    st.remoteClosed = endStream;
+    if (!endStream) begins(st);
+    if (st.expectContinue && !endStream) {
+      std::string block;
+      enc_.begin(block);
+      encodeStatus(block, 100);
+      appendFrameHeader(out_, block.size(), kHeaders, kFlagEndHeaders, st.id);
+      out_.append(block);
+    }
+    host_.dispatch(host_.user, st);  // (`st` may be gone: it is not touched again)
+  }
+
+  // More of it is here, or its end. The host is told when there is something
+  // where it had taken all there was; having been told, it takes what there is
+  // when it wants it.
+  MORO_NOINLINE void streamedMore(Stream& st, bool endStream) {
+    const size_t had = st.whole;
+    const bool fits = grpc::advance(st.body, st.whole, local_.grpcMaxMessage, st.tooLong);
+    if (st.whole != had) {  // no longer for the peer to complete: for the host to take
+      less(st.whole - had);
+      untaken_ += st.whole - had;
+      turns_.pass(st.id);
+    }
+    if (!fits) {
+      // What there is of the message is of no use. The host finds the messages
+      // before it, and then that this one was too long (tooLong).
+      less(st.body.size() - st.whole);
+      st.body.resize(st.whole);
+    }
+    if (st.body.size() == st.whole) st.begun = 0;
+    else if (st.begun == 0 || st.whole != had) st.begun = std::max<uint64_t>(now_, 1);
+    if (endStream) {
+      st.remoteClosed = true;
+      ends(st);
+      if (st.declared >= 0 && static_cast<uint64_t>(st.declared) != st.received) return streamError(st.id, kProtocolError);  // 8.1.1
+    } else {
+      creditStreamed(st);
+    }
+    const bool tell = (had == 0 && st.whole != 0) || endStream || st.tooLong != 0;
+    if (tell && st.user != nullptr && host_.readable != nullptr) host_.readable(host_.user, st.user);
+    creditConnection();
+  }
+
+  // The peer is given back what it has used of the window, except for the
+  // messages the host has yet to take: a client that sends faster than the
+  // application reads is stopped by that and by nothing else. (A message that
+  // is still arriving is given back for as it arrives, or one longer than the
+  // window could never be sent.)
+  void creditStreamed(Stream& st) {
+    if (st.remoteClosed || st.tooLong != 0 || st.recvUnacked <= st.whole) return;
+    const uint32_t due = st.recvUnacked - static_cast<uint32_t>(st.whole);
+    if (due < local_.initialWindowSize / 2 || !turns_.give(st.id, due, buffered_, now_)) return;
+    appendFrameHeader(out_, 4, kWindowUpdate, 0, st.id);
+    appendU32(out_, due);
+    st.recvWindow += due;
+    st.recvUnacked -= due;
+    if (st.begun != 0) st.begun = std::max<uint64_t>(now_, 1);
+  }
+
   // Give the peer back what it has used of a stream's window, once that is
-  // half of it: one WINDOW_UPDATE per half window rather than per frame.
+  // half of it: one WINDOW_UPDATE per half window rather than per frame. Not
+  // while others have their turn (Turns).
   void creditStream(Stream& st, bool endStream) {
     if (endStream || st.recvUnacked < local_.initialWindowSize / 2) return;
+    if (!turns_.give(st.id, st.recvUnacked, buffered_, now_)) return;
     appendFrameHeader(out_, 4, kWindowUpdate, 0, st.id);
     appendU32(out_, st.recvUnacked);
     st.recvWindow += st.recvUnacked;
     st.recvUnacked = 0;
   }
 
+  // Those that were not given more and may be now, the oldest first.
+  MORO_NOINLINE void creditWaiting() {
+    std::vector<uint32_t> ids;
+    streams_.forEach([&ids](uint32_t id, Stream* st) {
+      if (st->arriving) ids.push_back(id);
+    });
+    std::sort(ids.begin(), ids.end());
+    for (const uint32_t id : ids) {
+      Stream* st = find(id);
+      if (st->streamed) creditStreamed(*st);
+      else creditStream(*st, /*endStream=*/false);
+    }
+  }
+
   // The same for the connection - held back while more request body is
   // buffered than the session will hold at once, which is what stops a peer
-  // with many streams from making the server buffer maxBodySize for each.
-  void creditConnection() {
-    if (connRecvUnacked_ < local_.connectionWindow / 2) return;
+  // with many streams from making the server buffer maxBodySize for each. What
+  // is whole and the host has yet to take is held to the same, by itself: that
+  // is for the application to end, and nothing has to be given up for it.
+  // Without `shed`, for a caller that cannot have a request it holds taken
+  // from it now, what has to be given up is left for turn().
+  void creditConnection(bool shed = true) {
+    if (turns_.again()) [[unlikely]] creditWaiting();
+    if (connRecvUnacked_ < local_.connectionWindow / 2 || untaken_ > maxBuffered()) return;
     if (buffered_ > maxBuffered()) {
       if (connRecvWindow_ > 0) return;
+      if (!shed) {
+        shedDue_ = true;
+        return;
+      }
       shedBuffered();
       if (buffered_ > maxBuffered()) return;
     }
@@ -1462,26 +1637,58 @@ class Session {
     connRecvUnacked_ = 0;
   }
 
+  size_t longestBody() const {
+    return std::max(local_.maxBodySize, local_.grpcMaxMessage != 0 ? local_.grpcMaxMessage + grpc::kPrefix : 0);
+  }
   size_t maxBuffered() const {
-    return std::max<size_t>(2 * local_.maxBodySize, static_cast<size_t>(local_.connectionWindow) * 4);
+    return std::max<size_t>(2 * longestBody(), static_cast<size_t>(local_.connectionWindow) * 4);
+  }
+
+  // What the reader of heads is to hold them to. Where there are calls, how
+  // long a body may be depends on whether the request is one, which its head
+  // has to be read for (headerBlock).
+  static HeadLimits headLimits(const Settings& s) {
+    HeadLimits l = s;
+    if (s.grpcMaxMessage != 0) l.maxBodySize = SIZE_MAX;
+    return l;
   }
 
   // More request body is buffered than the session holds at once and the
   // connection's window is spent: no request still arriving can receive
   // another byte, so none of them would ever complete and the window would
-  // never reopen. The newest of them are given up - reset as refused, which
-  // tells a client nothing was processed and it may retry (8.7) - until the
-  // rest fit, and those go on.
+  // never reopen. (Turns keeps it from coming to that, for as many streams as
+  // there is room for the windows of.) The newest of them are given up - reset
+  // as refused, which tells a client nothing was processed and it may retry
+  // (8.7) - until the rest fit, and those go on. When there are none left, the
+  // newest of the calls the host has and that are in the middle of a message;
+  // it is told.
   void shedBuffered() {
     while (buffered_ > maxBuffered()) {
       Stream* newest = nullptr;
       streams_.forEach([&newest](uint32_t, Stream* st) {
-        if (!st->remoteClosed && (newest == nullptr || st->id > newest->id)) newest = st;
+        if (!st->arriving || st->body.size() == st->whole) return;
+        if (newest == nullptr || (st->dispatched != newest->dispatched ? newest->dispatched : st->id > newest->id)) newest = st;
       });
       if (newest == nullptr) return;
-      sendRst(newest->id, kRefusedStream);
+      sendRst(newest->id, newest->dispatched ? kEnhanceYourCalm : kRefusedStream);
+      abortHeld(*newest);
       drop(*newest);
     }
+  }
+
+  // A stream has a body to come, and has it no more.
+  void begins(Stream& st) {
+    st.arriving = true;
+    turns_.began();
+  }
+  void ends(Stream& st) {
+    if (!st.arriving) return;
+    st.arriving = false;
+    turns_.ended(st.id, st.recvUnacked);
+  }
+  void less(size_t n) {
+    buffered_ -= std::min(buffered_, n);
+    turns_.eased();
   }
 
   // A request with a body is complete and about to be the host's, or has been
@@ -1499,6 +1706,7 @@ class Session {
   // END_STREAM on a request: check the declared length, hand it to the host.
   void endOfRequest(Stream& st) {
     st.remoteClosed = true;
+    ends(st);
     if (st.declared >= 0 && static_cast<uint64_t>(st.declared) != st.body.size())
       return streamError(st.id, kProtocolError);  // 8.1.1: the lengths must agree
     buffered_ -= std::min(buffered_, st.body.size());
@@ -1511,11 +1719,34 @@ class Session {
 
   // ---- answers the session gives by itself ----
 
+  // The longest body a request may have. Of a call it is one message, and the
+  // limit on those is its own.
+  size_t bodyLimit(const Stream& st) const {
+    return st.call ? local_.grpcMaxMessage + grpc::kPrefix : local_.maxBodySize;
+  }
+
+  // One whose body is longer. A client that makes calls is told so as the
+  // status of the call (Trailers-Only: one header block, which is also the end).
+  void refuseBody(Stream& st, uint64_t size, bool endStream) {
+    if (!st.call) return refuse(st, 413, endStream);
+    std::string block;
+    enc_.begin(block);
+    encodeStatus(block, 200);
+    encodeField(block, "content-type", "application/grpc");
+    encodeField(block, "grpc-status", std::to_string(grpc::kResourceExhausted));
+    encodeField(block, "grpc-message", grpc::tooLongText(size, local_.grpcMaxMessage));
+    appendFrameHeader(out_, block.size(), kHeaders, kFlagEndHeaders | kFlagEndStream, st.id);
+    out_.append(block);
+    if (!endStream) sendRst(st.id, kNoError);
+    drop(st);
+  }
+
   // A request refused before it reaches the host (431, 413, 414): a response
   // with no body. When the request is still arriving the client is told to
   // stop (8.1.1), and what is already in flight is read past.
   void refuse(Stream& st, int status, bool endStream) {
     std::string block;
+    enc_.begin(block);
     encodeStatus(block, status);
     encodeField(block, "content-length", "0");
     appendFrameHeader(out_, block.size(), kHeaders, kFlagEndHeaders | kFlagEndStream, st.id);
@@ -1588,11 +1819,21 @@ class Session {
   // been released, or one already given to another request.
   bool flushStream(Stream& st, void*& wake) {
     bool finished = false;
+    const bool trailed = !st.trailers.empty();
     const size_t sent = writeData(st, st.pending.data() + st.pendingOff,
-                                  st.pending.size() - st.pendingOff, st.pendingEnd, finished);
+                                  st.pending.size() - st.pendingOff, st.pendingEnd && !trailed, finished);
     heldSent_ += sent;
     moved_ = true;
     if (finished) return false;
+    if (trailed && st.pendingOff + sent == st.pending.size()) {
+      std::string block;
+      enc_.begin(block);
+      block.append(st.trailers);
+      st.pending.clear();
+      st.pendingEnd = false;
+      sendHeaders(st, block, /*endStream=*/true);
+      return false;
+    }
     st.pendingOff += sent;
     if (st.pendingOff == st.pending.size()) {
       st.pending.clear();
@@ -1645,12 +1886,16 @@ class Session {
   // (8.1: the response may complete first); the stream is over either way.
   void localEnd(Stream& st) {
     st.localClosed = true;
+    st.trailers.clear();
     st.pending.clear();
     st.pendingOff = 0;
     st.pendingEnd = false;
     if (!st.remoteClosed) sendRst(st.id, kNoError);
     release(st);
+    calm_.answered();
+    const bool brought = st.arriving || st.whole != 0;
     drop(st);
+    if (brought) [[unlikely]] creditConnection(/*shed=*/false);  // what it had buffered is gone
   }
 
   // ---- errors ----
@@ -1674,7 +1919,7 @@ class Session {
     // given that is a request's worth of work for nothing, exactly as when
     // the peer resets it itself, and it costs the same (CVE-2023-44487); any
     // other is one more frame answered for free.
-    if (!calm(st != nullptr && st->dispatched ? kCostReset : kCostControl)) return;
+    if (!calm(st != nullptr && st->dispatched ? Calm::kCostReset : Calm::kCostControl)) return;
     sendRst(id, code);
     if (st == nullptr) return;
     abortHeld(*st);
@@ -1705,30 +1950,26 @@ class Session {
   // An error that ends the connection (5.4.1): GOAWAY, then nothing more.
   void connectionError(uint32_t code) {
     if (dead_) return;
-    appendFrameHeader(out_, 8, kGoaway, 0, 0);
-    appendU32(out_, lastStreamId_);
-    appendU32(out_, code);
-    goawaySent_ = true;
+    sendGoaway(code);
     dead_ = stop_ = true;
   }
 
-  // The budget for frames that make the server work for nothing: it refills
-  // at kCalmRate a second up to kCalmBurst. A peer that outruns it is told so
-  // and disconnected (ENHANCE_YOUR_CALM).
+  // (A second one may not name a stream above the first's, 6.8: what came
+  // between them was not processed.)
+  void sendGoaway(uint32_t code) {
+    if (!goawaySent_) goawayAt_ = lastStreamId_;
+    goawaySent_ = true;
+    appendFrameHeader(out_, 8, kGoaway, 0, 0);
+    appendU32(out_, goawayAt_);
+    appendU32(out_, code);
+  }
+
+  // A frame that cost the peer nothing and has nothing to show for itself
+  // (Calm). False: that was one too many, and the connection is over.
   bool calm(uint32_t cost) {
-    if (now_ > calmAt_) {
-      const uint64_t gained = (now_ - calmAt_) * kCalmRate / 1000;
-      if (gained > 0) {
-        calm_ = static_cast<uint32_t>(std::min<uint64_t>(kCalmBurst, calm_ + gained));
-        calmAt_ = now_;
-      }
-    }
-    if (calm_ < cost) {
-      connectionError(kEnhanceYourCalm);
-      return false;
-    }
-    calm_ -= cost;
-    return true;
+    if (calm_.spend(cost, now_)) return true;
+    connectionError(kEnhanceYourCalm);
+    return false;
   }
 
   // ---- streams ----
@@ -1746,6 +1987,7 @@ class Session {
       st = new Stream();
     }
     st->id = id;
+    st->since = now_;
     st->sendWindow = peerInitialWindow_;
     st->recvWindow = local_.initialWindowSize;
     streams_.insert(id, st);
@@ -1758,8 +2000,10 @@ class Session {
       st.user = nullptr;
       if (held_ > 0) held_--;
     }
-    if (!st.dispatched) {
-      buffered_ -= std::min(buffered_, st.body.size());
+    ends(st);
+    if (!st.dispatched || st.streamed) {
+      less(st.body.size() - st.whole);
+      untaken_ -= st.whole;
       given(st);
     }
     if (st.blocked) unblock(st.id);
@@ -1768,6 +2012,12 @@ class Session {
     st.recvUnacked = 0;
     st.declared = -1;
     st.remoteClosed = st.localClosed = st.dispatched = st.wantDrain = false;
+    st.call = st.streamed = false;
+    st.tooLong = 0;
+    st.begun = 0;
+    st.whole = 0;
+    st.received = 0;
+    st.trailers.clear();
     st.method = Method::OTHER;
     st.methodStr.clear();
     st.path.clear();
@@ -1795,10 +2045,6 @@ class Session {
     }
   }
 
-  static constexpr uint32_t kCalmBurst = 2000;
-  static constexpr uint32_t kCalmRate = 200;   // per second
-  static constexpr uint32_t kCostControl = 1;  // PING, SETTINGS, PRIORITY, an empty DATA frame
-  static constexpr uint32_t kCostReset = 4;    // RST_STREAM
   static constexpr uint32_t kMaxContinuations = 64;
   static constexpr size_t kRecentResets = 32;
   static constexpr size_t kFreeStreams = 128;
@@ -1808,19 +2054,16 @@ class Session {
   // A request body's declared length is reserved in full when the header
   // block arrives if it is at most kReserveAtOnce, and otherwise once one
   // kReserveShare-th of it has been received (dataBody).
-  // WINDOW_UPDATE frames that are free before any stream or DATA (a client
-  // opens its connection window with one), and the DATA bytes that pay for
-  // one more (windowUpdateAllowed): no client sends them more often than
-  // once per four kilobytes it takes in.
-  static constexpr uint64_t kWindowUpdateFree = 16;
-  static constexpr uint64_t kWindowUpdateBytes = 1024;
   static constexpr size_t kReserveAtOnce = 64 * 1024;
   static constexpr size_t kReserveShare = 16;
 
   Settings local_;
   Host host_;
   HeadReader head_;
+  Calm calm_;
+  Turns turns_;
   HpackDecoder hpack_;
+  Encoder enc_;
   std::string out_;
   std::string in_;  // a frame split across reads, or input kept while paused
   size_t inOff_ = 0;  // how much of in_ has been consumed
@@ -1837,6 +2080,8 @@ class Session {
   bool paused_ = false;
   bool stop_ = false;  // dead_ || paused_: the one flag the frame loop reads
   bool goawaySent_ = false;
+  bool shedDue_ = false;  // creditConnection
+  uint32_t goawayAt_ = 0;
 
   // The peer's settings.
   uint32_t peerMaxFrame_ = kMinFrameSize;
@@ -1844,11 +2089,11 @@ class Session {
 
   int64_t connSendWindow_ = kDefaultWindow;
   int64_t connGranted_ = kDefaultWindow;  // the window the peer has given in all: less connSendWindow_, the DATA bytes sent
-  uint64_t windowUpdates_ = 0;            // WINDOW_UPDATE frames taken free of charge
   bool connStarved_ = false;              // a stream is waiting for the connection's window
   int64_t connRecvWindow_ = kDefaultWindow;
   uint32_t connRecvUnacked_ = 0;
-  size_t buffered_ = 0;  // request body bytes held for requests not yet dispatched
+  size_t buffered_ = 0;  // request body bytes the host cannot have yet: of requests, and of messages (streamed), not all there
+  size_t untaken_ = 0;   // ...and the ones it has been told of and not taken
   size_t reserved_ = 0;  // ...and the capacity set aside for them (roomFor)
   size_t heads_ = 0;     // the heads of requests whose bodies are still arriving, by storage
   bool moved_ = false;   // a figure of memory() changed since counted()
@@ -1871,8 +2116,9 @@ class Session {
   size_t recentAt_ = 0;
 
   uint64_t now_ = 0;
-  uint64_t calmAt_ = 0;
-  uint32_t calm_ = 0;
+  uint64_t begunAt_ = 0;
+  uint64_t heardAt_ = 0;
+  uint64_t pinged_ = 0;
 };
 
 }  // namespace h2

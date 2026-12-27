@@ -20,6 +20,8 @@
 #include <cstring>
 #include <fstream>
 #include <initializer_list>
+#include <map>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -411,10 +413,21 @@ struct Harness {
   // When set, the host ends the response from inside writable(), as a
   // handler does that is told in place.
   bool endOnWritable = false;
+  // Every gRPC call is handed over with its head (hold it), and what it has
+  // when the host is told goes to `taken`, by stream - unless it is not to be.
+  bool takes = true;
+  std::map<uint32_t, std::string> taken;
+  std::vector<void*> readable;
 
   explicit Harness(Settings s = Settings()) : settings(s) {
     Host host;
     host.user = this;
+    host.streams = [](void*, const Stream& st) { return st.path != "/unary"; };
+    host.readable = [](void* u, void* held) {
+      Harness* h = static_cast<Harness*>(u);
+      h->readable.push_back(held);
+      if (h->takes) h->takeAll(*static_cast<Stream*>(held));
+    };
     host.dispatch = [](void* u, Stream& st) {
       Harness* h = static_cast<Harness*>(u);
       Seen seen{st.id, st.method, st.methodStr, st.path, st.query, st.body, {}};
@@ -454,6 +467,11 @@ struct Harness {
   // The client preface and an empty SETTINGS; discards the server's side.
   void open() {
     feed(std::string(kPreface) + frame(kSettings, 0, 0, ""));
+  }
+  void takeAll(Stream& st) {
+    std::string got;
+    session->take(st, got);
+    taken[st.id] += got;
   }
   // Answer a held request with a status and nothing else.
   void answer(Stream& st, int status = 200) {
@@ -503,6 +521,222 @@ static std::string times(const std::string& one, int n) {
   out.reserve(one.size() * static_cast<size_t>(n));
   for (int i = 0; i < n; i++) out += one;
   return out;
+}
+
+// The encoder's table against a decoder's: whatever is written, in whatever
+// order, with entries falling out at the far end and the client making its
+// table smaller and larger again, is read back as what was meant.
+static void encoderTable() {
+  const auto field = [](FieldBook& book, const std::string& n, const std::string& v) { return book.lasting(n, v); };
+
+  // What a repeated response comes to, and that nothing is lost on the way.
+  {
+    FieldBook book;
+    Encoder enc;
+    HpackDecoder dec;
+    const Field type = field(book, "content-type", "application/json");
+    const Field policy = field(book, "content-security-policy", std::string(300, 'c'));
+    const Field date = book.passing("date", "Sat, 26 Dec 2026 23:59:59 GMT");
+    size_t bytes[4];
+    for (int i = 0; i < 4; i++) {
+      std::string block;
+      enc.begin(block);
+      enc.status(block, 200);
+      enc.put(block, type);
+      enc.put(block, policy);
+      enc.put(block, date);
+      enc.length(block, 27, "27");
+      Fields got;
+      CHECK(decodeAll(dec, block, got));
+      CHECK((got == Fields{{":status", "200"}, {"content-type", "application/json"}, {"content-security-policy", std::string(300, 'c')},
+                           {"date", "Sat, 26 Dec 2026 23:59:59 GMT"}, {"content-length", "27"}}));
+      bytes[i] = block.size();
+    }
+    CHECK(bytes[0] > 380);  // told
+    CHECK(bytes[1] == 4 + 4);  // the length is what it was: told as something to keep
+    CHECK(bytes[2] == 5 && bytes[3] == 5);  // a byte each
+  }
+
+  // The same field has the same id, wherever it comes from; another value has another.
+  {
+    FieldBook book;
+    const Field a = field(book, "content-type", "text/plain"), b = field(book, "content-type", "text/plain"), c = field(book, "content-type", "text/html");
+    CHECK(a.id != 0 && a.id == b.id && a.id != c.id);
+    // What an application sets on one response: spelled out to a client that
+    // has not had it, put in its table the second time, a byte from then on.
+    Encoder mine, theirs;
+    const auto put = [&book](Encoder& enc, std::string_view n, std::string_view v) {
+      std::string out;
+      enc.putSeen(out, book, n, v);
+      return out;
+    };
+    const auto spelledOut = [](const std::string& b) { return b.size() > 1 && (b[0] & 0xc0) == 0; };
+    const auto kept = [](const std::string& b) { return b.size() > 1 && (b[0] & 0xc0) == 0x40; };
+    CHECK(spelledOut(put(mine, "x-token", "secret")) && kept(put(mine, "x-token", "secret")) && put(mine, "x-token", "secret").size() == 1);
+    // ...whatever others have been sent: nobody finds out by asking for it.
+    CHECK(spelledOut(put(theirs, "x-token", "secret")) && kept(put(theirs, "x-token", "secret")) && put(theirs, "x-token", "secret").size() == 1);
+    // It is the template's when there is one.
+    std::string block;
+    mine.put(block, a);
+    CHECK(kept(block) && spelledOut(put(mine, "content-type", "text/plain")) && put(mine, "content-type", "text/plain").size() == 1);
+    // Where the name ends and the value begins is part of what it is.
+    CHECK(spelledOut(put(mine, "x-ab", "c")) && spelledOut(put(mine, "x-a", "bc")));
+    CHECK(kept(put(mine, "x-ab", "c")) && kept(put(mine, "x-a", "bc")) && put(mine, "x-ab", "c") != put(mine, "x-a", "bc"));
+    // Never in a table: a cookie, and what is larger than one.
+    const Field cookie = field(book, "set-cookie", "sid=1");
+    CHECK(cookie.id == 0 && !cookie.literal.empty() && (cookie.literal[0] & 0xf0) == 0x10);
+    const Field huge = field(book, "x-huge", std::string(4096 - 32 - 6 + 1, 'h'));
+    CHECK(huge.id == 0);
+    const Field most = field(book, "x-huge", std::string(4096 - 32 - 6, 'h'));
+    CHECK(most.id != 0 && most.size == 4096);
+    for (int i = 0; i < 3; i++) CHECK(spelledOut(put(mine, "x-long", std::string(3000, 'l'))));
+    // Values that never come again are not kept, however many there are. (Two
+    // bytes are what is remembered of each: a few are taken for others.)
+    int more = 0;
+    for (int i = 0; i < 20000; i++) more += kept(put(mine, "x-request-id", "id-" + std::to_string(i)));
+    CHECK(more <= 8);
+    CHECK(put(theirs, "x-token", "secret").size() == 1);
+  }
+
+  // Every header that is the same in every response is a byte from the third on,
+  // however many there are, whatever they are called and however old the server is.
+  for (int run = 0; run < 300; run++) {
+    FieldBook book;
+    Encoder enc;
+    HpackDecoder dec;
+    const int fields = 5 + run % 36;
+    std::vector<std::pair<std::string, std::string>> same;
+    for (int i = 0; i < fields; i++) same.emplace_back("x-" + std::to_string(run * 1000 + i), std::string(static_cast<size_t>(i * 2), 'v'));
+    const Field prepared = book.lasting("content-type", "text/plain");
+    size_t last = 0;
+    for (int r = 0; r < 60; r++) {
+      for (int gone = 0; gone < run % 7; gone++) book.passing("date", std::to_string(gone));  // (ids are used up by other things)
+      std::string block;
+      enc.begin(block);
+      enc.status(block, 200);
+      enc.put(block, prepared);
+      Fields want = {{":status", "200"}, {"content-type", "text/plain"}};
+      for (int i = 0; i < fields; i++) {
+        if (i % 9 == 8 && r < 20) continue;  // (one that joins later)
+        want.push_back(same[static_cast<size_t>(i)]);
+        enc.putSeen(block, book, want.back().first, want.back().second);
+      }
+      want.emplace_back("x-id", std::to_string(run) + "-" + std::to_string(r) + "-only-once");
+      const size_t before = block.size();
+      enc.putSeen(block, book, want.back().first, want.back().second);
+      const size_t once = block.size() - before;
+      Fields got;
+      CHECK(decodeAll(dec, block, got) && got == want);
+      last = block.size() - once;
+    }
+    CHECK(last == static_cast<size_t>(2 + fields));
+  }
+
+  // The date of a connection that is answered now and then stays out of its table.
+  {
+    FieldBook book;
+    Encoder enc;
+    std::string block;
+    for (int i = 0; i < 100; i++) enc.putPassing(block, book.passing("date", std::to_string(i)), "date", std::to_string(i));
+    CHECK(enc.memory() == 0);
+    const Field now = book.passing("date", "now");
+    size_t bytes[3];
+    for (size_t& n : bytes) {
+      block.clear();
+      enc.putPassing(block, now, "date", "now");
+      n = block.size();
+    }
+    CHECK(bytes[0] == 6 && bytes[1] == 5 && bytes[2] == 1);
+  }
+
+  // At random. The decoder enforces what a client would: an index that names
+  // nothing, or a table larger than allowed, is an error.
+  std::srand(7);
+  const auto pick = [](int n) { return std::rand() % n; };
+  size_t blocks = 0, spelledOut = 0, sent = 0;
+  for (int run = 0; run < 60; run++) {
+    FieldBook book;
+    std::vector<std::pair<std::string, std::string>> texts;
+    std::vector<Field> lasting;
+    const int kinds = 1 + pick(run % 3 == 0 ? 200 : 20);
+    for (int i = 0; i < kinds; i++) {
+      const std::string n = pick(4) ? "x-field-" + std::to_string(pick(kinds)) : "content-type";
+      const std::string v(static_cast<size_t>(pick(run % 5 == 0 ? 4300 : 120)), static_cast<char>('a' + pick(26)));
+      texts.emplace_back(n, v);
+      lasting.push_back(book.lasting(n, v));
+    }
+    // Several connections to one book, each with its own table.
+    std::vector<std::unique_ptr<Encoder>> encs;
+    std::vector<std::unique_ptr<HpackDecoder>> decs;
+    std::vector<uint32_t> limits(4, 4096);
+    for (int i = 0; i < 4; i++) {
+      encs.push_back(std::make_unique<Encoder>());
+      decs.push_back(std::make_unique<HpackDecoder>());
+    }
+    Field date = book.passing("date", "0");
+    std::string dateText = "0";
+    for (int b = 0; b < 1500; b++) {
+      const int k = pick(4);
+      Encoder& enc = *encs[k];
+      HpackDecoder& dec = *decs[k];
+      if (pick(200) == 0) {  // the client says how large its table may be, more than once at times
+        for (int times = 1 + pick(3); times > 0; times--) {
+          const uint32_t sizes[] = {0, 1, 100, 4095, 4096, 65536};
+          limits[k] = sizes[pick(6)];
+          enc.peerTable(limits[k]);
+          dec.setMaxTableSize(limits[k]);
+        }
+        CHECK(enc.on() == (limits[k] >= 4096));
+      }
+      if (pick(50) == 0) {
+        dateText = std::to_string(run * 10000 + b);
+        date = book.passing("date", dateText);
+      }
+      Fields want;
+      std::string block;
+      enc.begin(block);
+      const int statuses[] = {200, 201, 204, 206, 301, 302, 304, 400, 401, 404, 429, 500, 503, 599};
+      const int status = statuses[pick(14)];
+      want.emplace_back(":status", std::to_string(status));
+      if (!enc.on()) {
+        encodeStatus(block, status);
+        for (int n = pick(6); n > 0; n--) {
+          const auto& t = texts[static_cast<size_t>(pick(kinds))];
+          want.push_back(t);
+          encodeField(block, t.first, t.second);
+        }
+        spelledOut++;
+      } else {
+        enc.status(block, status);
+        for (int n = pick(6); n > 0; n--) {
+          const size_t i = static_cast<size_t>(pick(kinds));
+          want.push_back(texts[i]);
+          enc.put(block, lasting[i]);
+        }
+        if (pick(2)) {
+          want.emplace_back("date", dateText);
+          enc.put(block, date);
+        }
+        for (int n = pick(3); n > 0; n--) {
+          const std::string v = std::to_string(pick(40) * 1000003);
+          want.emplace_back("x-now", v);
+          enc.putSeen(block, book, "x-now", v);
+        }
+        if (pick(2)) {
+          const std::string len = std::to_string(pick(3) ? 5 : pick(100000));
+          want.emplace_back("content-length", len);
+          enc.length(block, std::strtoull(len.c_str(), nullptr, 10), len);
+        }
+      }
+      Fields got;
+      const bool ok = decodeAll(dec, block, got);
+      CHECK(ok && got == want);
+      if (!ok || got != want) return;
+      blocks++;
+      sent += block.size();
+    }
+  }
+  CHECK(blocks == 60 * 1500 && spelledOut > 1000 && sent > 0);
 }
 
 static void sessionBasics() {
@@ -1246,15 +1480,16 @@ static void sessionBudget() {
     if (!h.session->dead()) std::fprintf(stderr, "budget: %d of %s did not end the connection\n", k.afford + 1, k.name);
     CHECK(h.session->dead() && goawayCode(out) == kEnhanceYourCalm);
   }
-  // The kinds draw on one budget: 499 resets and four PINGs are all of it.
+  // The kinds draw on one budget: 499 resets and four SETTINGS are all of it.
   {
     Harness h;
     h.open();
+    const std::string settings = frame(kSettings, 0, 0, "");
     std::string bytes;
     for (uint32_t i = 0; i < 499; i++) bytes += request(1 + 2 * i) + frame(kRstStream, 0, 1 + 2 * i, u32(kCancel));
-    h.feed(bytes + times(ping, 4));
+    h.feed(bytes + times(settings, 4));
     CHECK(!h.session->dead());
-    CHECK(goawayCode(h.feed(ping)) == kEnhanceYourCalm);
+    CHECK(goawayCode(h.feed(settings)) == kEnhanceYourCalm);
   }
   // The refill: nothing in 4 ms, one unit in 5, 200 in a second, and never
   // more than the burst however long the connection was quiet.
@@ -1636,23 +1871,24 @@ struct Uploader {
   // One frame on every stream that can send; false when none could.
   bool round() {
     bool any = false;
-    for (Up& u : ups) {
-      if (u.over) continue;
-      const size_t n = static_cast<size_t>(std::min<int64_t>({16384, connWindow, u.window, static_cast<int64_t>(u.left)}));
-      if (n == 0) continue;
-      any = true;
-      u.left -= n;
-      u.sent += n;
-      u.window -= static_cast<int64_t>(n);
-      connWindow -= static_cast<int64_t>(n);
-      size_t buffered = 0;
-      for (const Up& b : ups)
-        if (!b.over) buffered += b.sent;
-      peakBuffered = std::max(peakBuffered, buffered);
-      if (u.left == 0) u.over = true;
-      take(h.feed(frame(kData, u.left == 0 ? kFlagEndStream : 0, u.id, std::string(n, 'u'))));
-    }
+    for (Up& u : ups) any = step(u) || any;
     return any;
+  }
+  bool step(Up& u) {
+    if (u.over) return false;
+    const size_t n = static_cast<size_t>(std::min<int64_t>({16384, connWindow, u.window, static_cast<int64_t>(u.left)}));
+    if (n == 0) return false;
+    u.left -= n;
+    u.sent += n;
+    u.window -= static_cast<int64_t>(n);
+    connWindow -= static_cast<int64_t>(n);
+    size_t buffered = 0;
+    for (const Up& b : ups)
+      if (!b.over) buffered += b.sent;
+    peakBuffered = std::max(peakBuffered, buffered);
+    if (u.left == 0) u.over = true;
+    take(h.feed(frame(kData, u.left == 0 ? kFlagEndStream : 0, u.id, std::string(n, 'u'))));
+    return true;
   }
   bool allOver() const {
     for (const Up& u : ups)
@@ -1669,34 +1905,37 @@ static void sessionBuffering() {
   s.initialWindowSize = 65535;
   s.connectionWindow = 65535;
   const size_t bound = 4 * 65535;  // the larger of 2 x maxBodySize and four connection windows
-  // Four uploads of maxBodySize, arriving evenly, are more than the bound
-  // and a window on top of it. The session never holds more than that; each
-  // time the window is spent with no request able to complete, the newest is
-  // refused and the others go on. The bound holds two of these bodies and
-  // part of a third, so two complete - where, with nothing refused, none
-  // ever would.
+  // Four uploads near maxBodySize, arriving evenly, are more than the bound
+  // and a window on top of it. Each is given its window; past that one at a
+  // time is given more, so that they become whole one after the other and none
+  // has to be refused.
   {
     Harness h(s);
     h.open();
-    Uploader up(h, 4, 100000, 65535);
+    Uploader up(h, 4, 95000, 65535);
+    while (up.round()) {
+    }
+    CHECK(up.peakBuffered <= bound + 65535);
+    CHECK(up.allOver() && up.refused.empty());
+    CHECK(h.requests.size() == 4 && h.requests[0].id == 1);
+    for (const Seen& r : h.requests) CHECK(r.body.size() == 95000);
+    CHECK(!h.session->dead() && h.session->unfinished() == 0 && !h.session->waitsForTurn());
+  }
+  // Eight whose windows are more than the bound by themselves: the session
+  // never holds more than that and a window on top of it, and when the window
+  // is spent with no request able to complete, the newest is refused and the
+  // others go on.
+  {
+    Harness h(s);
+    h.open();
+    Uploader up(h, 8, 65000, 65535);
     while (up.round()) {
     }
     CHECK(up.peakBuffered > bound && up.peakBuffered <= bound + 65535);
     CHECK(up.allOver());
-    CHECK(h.requests.size() == 2 && up.refused == (std::vector<uint32_t>{7, 5}));
-    for (const Seen& r : h.requests) CHECK(r.body.size() == 100000);
-    CHECK(!h.session->dead() && h.session->streamCount() == 2);
-  }
-  // Three, the last of them shorter: one is refused and two complete, the
-  // short one among them.
-  {
-    Harness h(s);
-    h.open();
-    Uploader up(h, 3, 100000, 65535);
-    up.ups[2].left = 90000;
-    while (up.round()) {
-    }
-    CHECK(up.allOver() && h.requests.size() == 3 && up.refused.empty());
+    CHECK(!up.refused.empty() && up.refused.front() == 15 && std::is_sorted(up.refused.rbegin(), up.refused.rend()));
+    CHECK(h.requests.size() == 8 - up.refused.size() && h.requests.size() >= 4);
+    CHECK(!h.session->dead() && h.session->unfinished() == 0);
   }
   // Under the bound nothing is refused: two uploads of maxBodySize.
   {
@@ -1712,17 +1951,19 @@ static void sessionBuffering() {
   // peer, or refused for its size.
   for (const bool byReset : {true, false}) {
     Settings t = s;
-    t.maxBodySize = 90000;  // the bound is still four windows
+    t.maxBodySize = 60000;  // the bound is still four windows
     Harness h(t);
     h.open();
-    Uploader up(h, 4, 90000, 65535);
-    for (int i = 0; i < 4; i++) up.round();  // 4 x 65536: four bytes past the bound
-    CHECK(up.connWindow == 65535 - 32768);   // half a window used and not given back
+    Uploader up(h, 6, 60000, 65535);
+    up.round();
+    up.round();
+    for (int i = 0; i < 4; i++) up.step(up.ups[i]);  // 16 x 16384: four bytes past the bound
+    CHECK(up.connWindow == 65535 - 32768);           // half a window used and not given back
     std::vector<Frame> out;
     if (byReset) {
       out = h.feed(frame(kRstStream, 0, 7, u32(kCancel)));
     } else {
-      out = h.feed(frame(kData, 0, 7, std::string(16384, 'u')) + frame(kData, 0, 7, std::string(8081, 'u')));  // 90001
+      out = h.feed(frame(kData, 0, 7, std::string(10849, 'u')));  // 60001
       CHECK(statusOn(out, 7) == "413");
     }
     CHECK(has(out, kWindowUpdate, 0));
@@ -2187,7 +2428,7 @@ static void sessionWindowUpdateBudget() {
     Harness h;
     h.open();
     std::string flood;
-    for (int i = 0; i < 16 + 1 + 2000; i++) flood += frame(kWindowUpdate, 0, 0, u32(1));
+    for (int i = 0; i < 16 + 2000; i++) flood += frame(kWindowUpdate, 0, 0, u32(1));
     h.feed(flood);
     CHECK(!h.session->dead());
     const std::vector<Frame> out = h.feed(frame(kWindowUpdate, 0, 0, u32(1)));
@@ -2372,6 +2613,312 @@ static void sessionHeldHeads() {
 
 // Cookie fields are one field to the application (RFC 9113 8.2.3), and an
 // authority is never empty.
+// Calls (grpc.h): a client that keeps to flow control sends messages of any
+// size in frames of any size, on several streams at once, to a host that takes
+// them when it likes and only ever knows of them by what it is told; and is
+// answered with messages and trailers through windows as narrow. Everything
+// arrives, in order and whole, nobody waits for good, and nothing is left
+// behind.
+struct CallHost {
+  Session* session = nullptr;
+  struct Call {
+    Stream* st = nullptr;
+    std::string got;      // what was taken
+    bool told = true;     // there is, or may be, something to take (the first look is the host's own)
+    bool ended = false;
+    bool truncated = false;
+    bool waiting = false;  // for writable()
+    size_t sent = 0;       // messages of the answer
+    bool answered = false;
+  };
+  std::map<uint32_t, Call> calls;
+  size_t tolds = 0;
+};
+static std::string messageOf(const std::string& body, bool compressed = false) {
+  char prefix[grpc::kPrefix];
+  grpc::putPrefix(prefix, compressed, static_cast<uint32_t>(body.size()));
+  return std::string(prefix, sizeof(prefix)) + body;
+}
+static void sessionCalls() {
+  CHECK(grpc::isCallType("application/grpc") && grpc::isCallType("application/grpc+proto") && grpc::isCallType("APPLICATION/GRPC;a=b"));
+  CHECK(!grpc::isCallType("application/grpc-web") && !grpc::isCallType("application/grp") && !grpc::isCallType(""));
+  uint32_t ms = 0;
+  CHECK(grpc::parseTimeout("1S", ms) && ms == 1000);
+  CHECK(grpc::parseTimeout("1n", ms) && ms == 1);
+  CHECK(grpc::parseTimeout("99999999H", ms) && ms == UINT32_MAX);
+  CHECK(!grpc::parseTimeout("", ms) && !grpc::parseTimeout("S", ms) && !grpc::parseTimeout("123456789S", ms) && !grpc::parseTimeout("1s", ms));
+
+  // What the host does not take stops the client at its window, to the byte;
+  // what it does take is given back, once it is half of it.
+  {
+    Settings settings;
+    settings.initialWindowSize = 10000;
+    settings.grpcMaxMessage = 50000;
+    Host host;
+    Stream* held = nullptr;
+    host.user = &held;
+    host.dispatch = [](void* u, Stream& st) { *static_cast<Stream**>(u) = &st; };
+    host.streams = [](void*, const Stream&) { return true; };
+    Session session(settings, host);
+    session.start();
+    std::string wire = std::string(kPreface) + frame(kSettings, 0, 0, "") +
+                       frame(kHeaders, kFlagEndHeaders, 1, ::head({{":method", "POST"}, {":scheme", "http"}, {":path", "/s"}, {":authority", "a"}, {"content-type", "application/grpc"}}));
+    for (int i = 0; i < 10; i++) wire += frame(kData, 0, 1, messageOf(std::string(995, 'x')));
+    session.feed(wire.data(), wire.size(), 1000);
+    CHECK(held != nullptr);
+    const auto given = [&] {
+      uint32_t n = 0;
+      for (const Frame& f : parseFrames(session.out()))
+        if (f.type == kWindowUpdate && f.stream == 1) n += readU32(reinterpret_cast<const uint8_t*>(f.payload.data()));
+      session.out().clear();
+      return n;
+    };
+    CHECK(given() == 0);  // (ten thousand bytes have come, and none was taken)
+    std::string got;
+    session.take(*held, got);
+    CHECK(got.size() == 10000 && given() == 10000);
+    // A message that is still arriving is given back for: it is longer than the window.
+    const std::string big = messageOf(std::string(30000, 'y'));
+    size_t sent = 0;
+    int64_t window = 10000;
+    for (int turns = 0; sent < big.size() && turns < 100; turns++) {
+      const size_t n = std::min<size_t>(big.size() - sent, static_cast<size_t>(window));
+      const std::string f = frame(kData, 0, 1, big.substr(sent, n));
+      session.feed(f.data(), f.size(), 1000);
+      sent += n;
+      window += static_cast<int64_t>(given()) - static_cast<int64_t>(n);
+    }
+    CHECK(sent == big.size() && !session.dead());
+    session.take(*held, got);
+    CHECK(got == big);
+  }
+
+  std::srand(11);
+  const auto pick = [](size_t n) { return static_cast<size_t>(std::rand()) % n; };
+  for (int run = 0; run < 400; run++) {
+    Settings settings;
+    settings.initialWindowSize = static_cast<uint32_t>(1000 + pick(60000));
+    settings.connectionWindow = static_cast<uint32_t>(65535 + pick(100000));
+    settings.grpcMaxMessage = 200000;
+    settings.maxBodySize = 300;  // (for requests; calls have the limit above)
+    CallHost ch;
+    Host host;
+    host.user = &ch;
+    host.dispatch = [](void* u, Stream& st) {
+      CallHost* h = static_cast<CallHost*>(u);
+      CallHost::Call& c = h->calls[st.id];
+      c.st = &st;
+      h->session->hold(st, &st);
+      if (!st.streamed) {  // whole: the host takes the body with the request
+        c.got = st.body;
+        c.ended = true;
+        c.told = false;
+      }
+    };
+    host.aborted = [](void*, void*) { CHECK(false); };
+    host.writable = [](void* u, void* held) { static_cast<CallHost*>(u)->calls[static_cast<Stream*>(held)->id].waiting = false; };
+    host.streams = [](void*, const Stream& st) { return st.path == "/stream"; };
+    host.readable = [](void* u, void* held) {
+      CallHost* h = static_cast<CallHost*>(u);
+      h->calls[static_cast<Stream*>(held)->id].told = true;
+      h->tolds++;
+    };
+    Session session(settings, host);
+    ch.session = &session;
+    session.start();
+
+    // The client.
+    struct Out {
+      std::string bytes;      // all it has to send
+      size_t at = 0;
+      int64_t window = 0;     // what it may send
+      bool opened = false, closed = false;
+      // What it is sent.
+      std::string body;
+      Fields trailers;
+      int heads = 0;
+      bool over = false;
+      int64_t given = 0;      // what the server may still send it
+    };
+    std::map<uint32_t, Out> client;
+    HpackDecoder dec;
+    int64_t connWindow = 65535, connGiven = 65535;
+    const int64_t theirs = static_cast<int64_t>(200 + pick(30000));  // the stream window it gives
+    const size_t streams = 1 + pick(6);
+    const size_t answers = pick(5);
+    for (size_t k = 0; k < streams; k++) {
+      Out& o = client[static_cast<uint32_t>(2 * k + 1)];
+      o.window = settings.initialWindowSize;
+      o.given = theirs;
+      const bool stream = pick(3) != 0;
+      const size_t messages = stream ? pick(8) : 1;
+      for (size_t m = 0; m < messages; m++) o.bytes += messageOf(std::string(pick(m == 2 ? 200001 : 9000), static_cast<char>('a' + m)));
+      if (stream && pick(8) == 0) o.bytes += messageOf("cut off").substr(0, 1 + pick(10));
+      if (!stream) o.heads = -100;  // marks a call with one message (below)
+    }
+    std::string wire = std::string(kPreface) + frame(kSettings, 0, 0, std::string("\x00\x04", 2) + u32(static_cast<uint32_t>(theirs)));
+    const auto readServer = [&] {
+      for (const Frame& f : parseFrames(session.out())) {
+        CHECK(f.type != kGoaway);
+        if (f.type == kWindowUpdate) {
+          const uint32_t n = readU32(reinterpret_cast<const uint8_t*>(f.payload.data()));
+          CHECK(n > 0);
+          (f.stream == 0 ? connWindow : client[f.stream].window) += n;
+        } else if (f.type == kData) {
+          Out& o = client[f.stream];
+          CHECK(!o.over);
+          o.body += f.payload;
+          o.given -= static_cast<int64_t>(f.payload.size());
+          connGiven -= static_cast<int64_t>(f.payload.size());
+          CHECK(o.given >= 0 && connGiven >= 0);
+          CHECK((f.flags & kFlagEndStream) == 0);  // the trailers end it
+        } else if (f.type == kHeaders) {
+          Out& o = client[f.stream];
+          Fields got;
+          CHECK(decodeAll(dec, f.payload, got));
+          o.heads++;
+          if (f.flags & kFlagEndStream) {
+            o.trailers = got;
+            o.over = true;
+          }
+        }
+      }
+      session.out().clear();
+    };
+    uint64_t now = 1000;
+    const auto feed = [&] {
+      while (!wire.empty()) {
+        const size_t n = pick(4) ? wire.size() : 1 + pick(wire.size());
+        session.feed(wire.data(), n, now += 10);
+        wire.erase(0, n);
+        readServer();
+        CHECK(!session.dead());
+      }
+    };
+    feed();
+    size_t idle = 0;
+    for (size_t turn = 0; turn < 200000 && idle < 50; turn++) {
+      bool moved = false;
+      const uint32_t id = static_cast<uint32_t>(2 * pick(streams) + 1);
+      Out& o = client[id];
+      const bool whole = o.heads < 0;
+      switch (pick(4)) {
+        case 0:
+        case 1: {  // the client sends
+          if (!o.opened) {
+            o.opened = moved = true;
+            const Fields head = {{":method", "POST"}, {":scheme", "http"}, {":path", whole ? "/one" : "/stream"}, {":authority", "a"}, {"content-type", "application/grpc"}};
+            // (Streams are opened in order.)
+            for (uint32_t before = 1; before < id; before += 2) {
+              if (!client[before].opened) {
+                client[before].opened = true;
+                Fields other = head;
+                other[2].second = client[before].heads < 0 ? "/one" : "/stream";
+                wire += frame(kHeaders, kFlagEndHeaders, before, ::head(other));
+              }
+            }
+            wire += frame(kHeaders, kFlagEndHeaders, id, ::head(head));
+          } else if (!o.closed) {
+            const size_t can = static_cast<size_t>(std::max<int64_t>(0, std::min(o.window, connWindow)));
+            const size_t n = std::min({o.bytes.size() - o.at, can, 1 + pick(16384)});
+            const bool last = o.at + n == o.bytes.size() && pick(3) != 0;
+            if (n != 0 || last) {
+              wire += frame(kData, last ? kFlagEndStream : 0, id, o.bytes.substr(o.at, n));
+              o.at += n;
+              o.window -= static_cast<int64_t>(n);
+              connWindow -= static_cast<int64_t>(n);
+              o.closed = last;
+              moved = true;
+            }
+          }
+          feed();
+          break;
+        }
+        case 2: {  // the host takes what it knows of
+          auto it = ch.calls.find(id);
+          if (it == ch.calls.end() || it->second.answered || !it->second.told || pick(3) == 0) break;
+          CallHost::Call& c = it->second;
+          std::string more;
+          session.take(*c.st, more);
+          readServer();
+          c.got += more;
+          c.ended = Session::drained(*c.st);
+          c.truncated = Session::truncated(*c.st);
+          c.told = false;
+          moved = true;
+          break;
+        }
+        default: {  // the host answers a call that has ended, the client opens its windows
+          if (o.opened && !o.over) {
+            const uint32_t n = static_cast<uint32_t>(1 + pick(5000));
+            if (o.given < 60000) {
+              o.given += n;
+              wire += frame(kWindowUpdate, 0, id, u32(n));
+            }
+            if (connGiven < 60000) {
+              connGiven += 6000;
+              wire += frame(kWindowUpdate, 0, 0, u32(6000));
+            }
+            moved = !wire.empty();
+            feed();
+          }
+          auto it = ch.calls.find(id);
+          if (it == ch.calls.end() || !it->second.ended || it->second.answered || it->second.waiting) break;
+          CallHost::Call& c = it->second;
+          moved = true;
+          Stream& st = *c.st;
+          std::string block;
+          if (c.sent == 0 && answers != 0) {
+            session.encoder().begin(block);
+            session.encoder().status(block, 200);
+            session.sendHeaders(st, block, false);
+          }
+          if (c.sent < answers) {
+            const std::string body(pick(12000), static_cast<char>('A' + c.sent++));
+            if (session.sendMessage(st, false, body.data(), body.size()) >= 4096) {
+              st.wantDrain = true;
+              c.waiting = true;
+            }
+          } else {
+            const std::string count = std::to_string(c.sent);
+            const bool waits = Session::waits(st);
+            if (!waits) session.encoder().begin(block);
+            if (answers == 0) encodeStatus(block, 200);
+            encodeField(block, "grpc-status", "0");
+            encodeField(block, "x-count", count);
+            c.answered = true;
+            session.release(st);
+            session.sendTrailers(st, block);
+          }
+          readServer();
+          break;
+        }
+      }
+      idle = moved ? 0 : idle + (turn % 40 == 0);
+    }
+    for (auto& [id, o] : client) {
+      const CallHost::Call& c = ch.calls[id];
+      CHECK(o.opened && o.closed && o.over);
+      const bool cut = c.truncated;
+      CHECK(cut ? o.bytes.compare(0, c.got.size(), c.got) == 0 && o.bytes.size() - c.got.size() < 12 : c.got == o.bytes);
+      CHECK((o.heads < 0 ? o.heads + 100 : o.heads) == (answers == 0 ? 1 : 2));
+      CHECK(!o.trailers.empty() && o.trailers.back() == (std::pair<std::string, std::string>{"x-count", std::to_string(answers)}));
+      size_t at = 0, count = 0;
+      while (at + 5 <= o.body.size()) {
+        const uint32_t n = grpc::messageLength(o.body.data() + at);
+        CHECK(at + 5 + n <= o.body.size());
+        CHECK(o.body.substr(at + 5, n) == std::string(n, static_cast<char>('A' + count)));
+        at += 5 + n;
+        count++;
+      }
+      CHECK(at == o.body.size() && count == answers);
+      if (failures > 5) return;
+    }
+    CHECK(session.streamCount() == 0 && session.held() == 0 && session.heldBytes() == 0 && !session.anyBlocked());
+    CHECK(session.arriving() == 0);
+  }
+}
+
 static void sessionCookieAndAuthority() {
   auto seen = [](const Fields& extra, Settings s = Settings()) {
     Harness h(s);
@@ -2451,10 +2998,366 @@ static void sessionCookieAndAuthority() {
   }
 }
 
+// What a client may ask of a session, and what it may have it hold (intake.h):
+// clients that behave are never charged for it and never kept waiting for good.
+static void sessionIntake() {
+  const std::string ping = frame(kPing, 0, 0, "12345678");
+  const auto times = [](const std::string& what, int n) {
+    std::string all;
+    for (int i = 0; i < n; i++) all += what;
+    return all;
+  };
+  const auto request = [](uint32_t id) { return frame(kHeaders, kFlagEndHeaders | kFlagEndStream, id, ::head(get())); };
+  const Fields call = {{":method", "POST"}, {":scheme", "http"}, {":path", "/s"}, {":authority", "a"}, {"content-type", "application/grpc"}};
+  const auto begin = [&](uint32_t id, Fields extra = {}, bool end = false) {
+    Fields f = call;
+    f.insert(f.end(), extra.begin(), extra.end());
+    return frame(kHeaders, kFlagEndHeaders | (end ? kFlagEndStream : 0), id, ::head(f));
+  };
+  Settings calls;
+  calls.grpcMaxMessage = 4u << 20;
+
+  // A PING for everything the host writes, as gRPC for Go sends them, and one
+  // for each stream, is free; for nothing, it is not. (Not for the frames a
+  // window lets out: those are the client's own doing.)
+  {
+    Harness h(calls);
+    h.open();
+    h.hold = true;
+    h.feed(begin(1));
+    std::string block;
+    encodeStatus(block, 200);
+    h.session->sendHeaders(*h.heldStreams[0], block, false);
+    for (int i = 0; i < 5000 && !h.session->dead(); i++) {
+      h.session->sendMessage(*h.heldStreams[0], false, "0123456789", 10);
+      h.feed(ping + frame(kWindowUpdate, 0, 0, u32(15)) + frame(kWindowUpdate, 0, 1, u32(15)));
+    }
+    CHECK(!h.session->dead());
+    h.feed(times(ping, 1 + 5000 * 15 / 16384 + 2000));
+    CHECK(!h.session->dead());
+    CHECK(goawayCode(h.feed(ping)) == kEnhanceYourCalm);
+  }
+  // Requests given up after a while, at any rate.
+  for (const uint64_t wait : {100u, 99u}) {
+    Harness h;
+    h.open();
+    h.hold = true;
+    uint64_t now = 1000;
+    for (uint32_t i = 0; i < 4000 && !h.session->dead(); i += 200) {
+      std::string open, reset;
+      for (uint32_t k = i; k < i + 200; k++) {
+        open += request(1 + 2 * k);
+        reset += frame(kRstStream, 0, 1 + 2 * k, u32(kCancel));
+      }
+      h.feed(open, now);
+      h.feed(reset, now + wait);
+      now += wait;
+    }
+    CHECK(h.session->dead() == (wait < 100));
+  }
+  // ...or as many as were let through to their end, and the budget's 500 on top.
+  {
+    Harness h;
+    h.open();
+    h.hold = true;
+    uint32_t id = 1;
+    for (; id < 1200; id += 2) {
+      h.feed(request(id));
+      h.answer(*h.heldStreams.back());
+      h.take();
+    }
+    std::string bytes;
+    for (int i = 0; i < 600 + 500; i++, id += 2) bytes += request(id) + frame(kRstStream, 0, id, u32(kCancel));
+    h.feed(bytes);
+    CHECK(!h.session->dead());
+    CHECK(goawayCode(h.feed(request(id) + frame(kRstStream, 0, id, u32(kCancel)))) == kEnhanceYourCalm);
+  }
+  // A reset of a stream the server has ended before the client had: gRPC for Go
+  // sends one for each. It is late by nature, and free once for each stream.
+  {
+    Harness h(calls);
+    h.open();
+    h.hold = true;
+    uint32_t id = 1;
+    for (; id < 12000 && !h.session->dead(); id += 2) {
+      h.feed(begin(id));
+      h.answer(*h.heldStreams.back());
+      h.take();
+      h.feed(frame(kRstStream, 0, id, u32(kNoError)));
+    }
+    CHECK(!h.session->dead() && h.requests.size() == 6000);
+    h.feed(times(frame(kRstStream, 0, 1, u32(kNoError)), 2000));
+    CHECK(!h.session->dead());
+    CHECK(goawayCode(h.feed(frame(kRstStream, 0, 1, u32(kNoError)))) == kEnhanceYourCalm);
+  }
+
+  // A GOAWAY after another names no stream above the first's (6.8).
+  {
+    Harness h;
+    h.open();
+    h.hold = true;
+    h.feed(request(1) + request(3));
+    h.session->goaway();
+    const auto lastId = [](const std::vector<Frame>& out) {
+      uint32_t id = 0xffffffff;
+      for (const Frame& f : out)
+        if (f.type == kGoaway) id = readU32(reinterpret_cast<const uint8_t*>(f.payload.data()));
+      return id;
+    };
+    CHECK(lastId(h.take()) == 3);
+    CHECK(lastId(h.feed(request(5) + request(7) + frame(kData, 0, 0, "x"))) == 3 && h.session->dead());
+  }
+
+  // The length a call declares is held to, whatever becomes of its messages.
+  {
+    Harness h(calls);
+    h.open();
+    h.hold = true;
+    CHECK(rstCode(h.feed(begin(1, {{"content-length", "100"}}, /*end=*/true)), 1) == kProtocolError);
+    CHECK(h.requests.empty());
+    // One that is too long: the host hears that, and not that the lengths differ.
+    const std::string prefix("\x00\x00\x50\x00\x00", 5);  // 5 MiB
+    h.feed(begin(3, {{"content-length", std::to_string(5 + 30000)}}));
+    h.feed(frame(kData, 0, 3, prefix + std::string(10000, 'x')));
+    CHECK(h.readable.size() == 1 && h.heldStreams.back()->tooLong == 5u << 20);
+    h.feed(frame(kData, 0, 3, std::string(10000, 'x')) + frame(kData, 0, 3, std::string(10000, 'x')));
+    h.feed(frame(kHeaders, kFlagEndHeaders | kFlagEndStream, 3, ::head({{"x-end", "1"}})));
+    CHECK(h.aborted.empty() && h.readable.size() == 2 && h.heldStreams.back()->remoteClosed && !h.session->dead());
+    h.answer(*h.heldStreams.back());
+    CHECK(!has(h.take(), kRstStream) && h.session->streamCount() == 0);
+  }
+
+  // Calls with a long message each, sent side by side by a client that keeps to
+  // its windows: all of them get there, taken as they come or handed over whole.
+  for (const bool whole : {false, true}) {
+    for (const int n : {10, 16, 20}) {
+      Harness h(calls);
+      h.open();
+      h.hold = true;
+      std::string message("\x00\x00\x40\x00\x00", 5);  // 4 MiB
+      message.append(4u << 20, 'm');
+      struct Up {
+        size_t sent = 0;
+        int64_t window = 1 << 20;
+      };
+      std::vector<Up> ups(static_cast<size_t>(n));
+      int64_t conn = (8 << 20);
+      const auto take = [&](const std::vector<Frame>& out) {
+        for (const Frame& f : out) {
+          if (f.type != kWindowUpdate) continue;
+          const uint32_t inc = readU32(reinterpret_cast<const uint8_t*>(f.payload.data()));
+          if (f.stream == 0) conn += inc;
+          else ups[(f.stream - 1) / 2].window += inc;
+        }
+      };
+      for (int i = 0; i < n; i++) {
+        Fields f = call;
+        if (whole) f[2].second = "/unary";
+        take(h.feed(frame(kHeaders, kFlagEndHeaders, 1 + 2 * static_cast<uint32_t>(i), ::head(f))));
+      }
+      size_t peak = 0;
+      for (bool any = true; any && !h.session->dead();) {
+        any = false;
+        for (size_t i = 0; i < ups.size(); i++) {
+          Up& u = ups[i];
+          const size_t k = static_cast<size_t>(std::min<int64_t>({16384, conn, u.window, static_cast<int64_t>(message.size() - u.sent)}));
+          if (k == 0) continue;
+          any = true;
+          const bool last = u.sent + k == message.size();
+          const std::string f = frame(kData, last ? kFlagEndStream : 0, 1 + 2 * static_cast<uint32_t>(i), message.substr(u.sent, k));
+          u.sent += k;
+          u.window -= static_cast<int64_t>(k);
+          conn -= static_cast<int64_t>(k);
+          take(h.feed(f));
+          peak = std::max(peak, h.session->unfinished());
+        }
+      }
+      size_t done = 0;
+      for (const Up& u : ups) done += u.sent == message.size();
+      CHECK(done == ups.size() && h.aborted.empty() && !h.session->dead());
+      CHECK(peak <= (32u << 20) && h.session->unfinished() == 0 && !h.session->waitsForTurn());
+      if (whole) CHECK(h.requests.size() == ups.size() && h.requests.back().body.size() == message.size());
+      else CHECK(h.taken.size() == ups.size() && h.taken[1] == message);
+    }
+  }
+  // Seventy of them, more than there is room for the windows of: the newest
+  // are given up, and the host is told of the ones it has. The others go on.
+  {
+    Harness h(calls);
+    h.open();
+    h.hold = true;
+    std::string message("\x00\x00\x40\x00\x00", 5);
+    message.append(1u << 20, 'm');
+    for (uint32_t i = 0; i < 70; i++) h.feed(begin(1 + 2 * i));
+    int64_t conn = 8 << 20;
+    size_t at = 0;
+    std::vector<uint32_t> gone;
+    for (; at < (1u << 20) - 16384 && gone.empty(); at += 16384) {
+      for (uint32_t i = 0; i < 70; i++) {
+        for (const Frame& f : h.feed(frame(kData, 0, 1 + 2 * i, message.substr(at, 16384)))) {
+          if (f.type == kWindowUpdate && f.stream == 0) conn += readU32(reinterpret_cast<const uint8_t*>(f.payload.data()));
+          if (f.type == kRstStream) {
+            CHECK(rstCode({f}, f.stream) == kEnhanceYourCalm);
+            gone.push_back(f.stream);
+          }
+        }
+        conn -= 16384;
+        if (!gone.empty()) break;
+      }
+    }
+    CHECK(!gone.empty() && gone.front() == 139 && h.aborted.size() == gone.size() && conn > 0);
+    CHECK(!h.session->dead() && h.session->unfinished() <= (32u << 20));
+  }
+  // What is whole and not taken holds nobody up but its own call, up to the
+  // same bound; past it the connection waits for the application, and goes on
+  // when that has taken some.
+  {
+    Harness h(calls);
+    h.open();
+    h.hold = true;
+    h.takes = false;
+    std::string message("\x00\x00\x00\x3f\xfb", 5);  // a frame each
+    message.append(16384 - 5, 'm');
+    int64_t conn = 8 << 20;
+    const auto conns = [&](const std::vector<Frame>& out) {
+      for (const Frame& f : out)
+        if (f.type == kWindowUpdate && f.stream == 0) conn += readU32(reinterpret_cast<const uint8_t*>(f.payload.data()));
+    };
+    uint32_t id = 1;
+    for (; conn > 0 && id < 200; id += 2) {
+      conns(h.feed(begin(id)));
+      for (int i = 0; i < 64 && conn > 0; i++) {
+        conn -= 16384;
+        conns(h.feed(frame(kData, 0, id, message)));
+      }
+    }
+    CHECK(conn == 0 && (id - 1) / 2 >= 36 && h.aborted.empty() && h.session->unfinished() == 0);  // 32 MiB and a window
+    for (int i = 0; i < 8; i++) h.takeAll(*h.heldStreams[static_cast<size_t>(i)]);
+    conns(h.take());
+    CHECK(conn >= 4 << 20 && !h.session->dead());
+  }
+  // The window comes back when the host ends calls it has not taken from, or
+  // gives them up.
+  for (const bool ends : {true, false}) {
+    Harness h(calls);
+    h.open();
+    h.hold = true;
+    h.takes = false;
+    int64_t conn = 8 << 20;
+    for (int round = 0; round < 30; round++) {
+      const uint32_t id = 1 + 2 * static_cast<uint32_t>(round);
+      std::string message("\x00\x00\x40\x00\x00", 5);
+      message.append(1u << 19, 'm');  // half a megabyte of four
+      const auto conns = [&](const std::vector<Frame>& out) {
+        for (const Frame& f : out)
+          if (f.type == kWindowUpdate && f.stream == 0) conn += readU32(reinterpret_cast<const uint8_t*>(f.payload.data()));
+      };
+      conns(h.feed(begin(id)));
+      for (size_t at = 0; at < message.size(); at += 16384) {
+        const std::string piece = message.substr(at, 16384);
+        conn -= static_cast<int64_t>(piece.size());
+        conns(h.feed(frame(kData, 0, id, piece)));
+      }
+      Stream& st = *h.heldStreams.back();
+      if (ends) h.answer(st);
+      else h.session->reset(st, kCancel);
+      conns(h.take());
+      CHECK(conn >= 4 << 20);
+    }
+    CHECK(!h.session->dead() && h.session->unfinished() == 0 && h.session->streamCount() == 0);
+  }
+  // A message that has begun is given so long to be whole, however steadily it
+  // comes; one that waits for the server is not. (The call may be open for as
+  // long as it likes.)
+  {
+    Harness h(calls);
+    h.open();
+    h.hold = true;
+    h.takes = false;
+    const std::string half = messageOf(std::string(1000, 'x')).substr(0, 500);
+    h.feed(begin(1) + begin(3) + begin(5) + begin(7), 1000);
+    h.feed(frame(kData, 0, 1, half) + frame(kData, 0, 3, messageOf("whole")), 2000);
+    h.feed(frame(kData, 0, 1, "x"), 11000);  // (a byte more is no new beginning)
+    // Its window is spent by what the host has not taken: it cannot go on.
+    std::string full;
+    for (int i = 0; i < 63; i++) full += frame(kData, 0, 5, messageOf(std::string(16384 - 5, 'y')));
+    h.feed(full + frame(kData, 0, 5, messageOf(std::string(20000, 'z')).substr(0, 16384)), 2000);
+    h.session->expire(12000, 10000);
+    CHECK(h.aborted.empty() && h.take().empty());
+    h.session->expire(12001, 10000);
+    CHECK(h.aborted.size() == 1 && h.aborted[0] == h.heldStreams[0] && rstCode(h.take(), 1) == kCancel);
+    h.session->expire(1000000, 10000);
+    CHECK(h.aborted.size() == 1 && h.session->streamCount() == 3);
+    // Given room again, it has the time again; and a new message has its own.
+    h.takeAll(*h.heldStreams[2]);
+    h.take();
+    h.feed(frame(kData, 0, 3, half), 1005000);
+    h.session->expire(1010000, 10000);
+    CHECK(h.aborted.size() == 1);
+    h.session->expire(1010001, 10000);
+    CHECK(h.aborted.size() == 2 && h.aborted[1] == h.heldStreams[2]);
+    h.session->expire(1015001, 10000);
+    CHECK(h.aborted.size() == 3 && h.aborted[2] == h.heldStreams[1] && h.session->streamCount() == 1 && h.session->unfinished() == 0);
+  }
+  // One that falls silent in its turn loses it after a second.
+  {
+    Settings s = calls;
+    s.maxBodySize = 1u << 20;
+    s.grpcMaxMessage = 14u << 20;  // the bound is 32 MiB, and past 18 one goes at a time
+    Harness h(s);
+    h.open();
+    h.hold = true;
+    std::string message("\x00\x00\xe0\x00\x00", 5);  // 14 MiB
+    message.append(14u << 20, 'm');
+    struct Up {
+      size_t sent = 0;
+      int64_t window = 1 << 20;
+    } ups[2];
+    const auto take = [&](const std::vector<Frame>& out) {
+      for (const Frame& f : out)
+        if (f.type == kWindowUpdate && f.stream != 0) ups[(f.stream - 1) / 2].window += readU32(reinterpret_cast<const uint8_t*>(f.payload.data()));
+    };
+    take(h.feed(begin(1) + begin(3)));
+    const auto send = [&](size_t i) {
+      Up& u = ups[i];
+      const size_t k = static_cast<size_t>(std::min<int64_t>({16384, u.window, static_cast<int64_t>(message.size() - u.sent)}));
+      if (k == 0) return false;
+      const std::string piece = message.substr(u.sent, k);
+      u.sent += k;
+      u.window -= static_cast<int64_t>(k);
+      take(h.feed(frame(kData, u.sent == message.size() ? kFlagEndStream : 0, 1 + 2 * static_cast<uint32_t>(i), piece)));
+      return true;
+    };
+    while (ups[0].sent < (9u << 20) && ups[1].window > 0) {
+      send(0);
+      send(1);
+    }
+    // Both on, until one of them is not given more; the other then stops.
+    int silent = -1;
+    while (silent < 0) {
+      const bool a = send(0), b = send(1);
+      if (!a || !b) silent = a ? 0 : 1;
+      if (!a && !b) break;
+    }
+    CHECK(silent >= 0 && h.session->waitsForTurn());
+    const size_t other = silent == 0 ? 1 : 0;
+    CHECK(!h.session->turn(1500));  // (fed at 1000)
+    CHECK(h.session->turn(2100));
+    take(h.take());
+    while (send(other)) {
+    }
+    CHECK(ups[other].sent == message.size());
+    while (send(static_cast<size_t>(silent))) {
+    }
+    CHECK(ups[0].sent == message.size() && ups[1].sent == message.size() && h.session->unfinished() == 0);
+  }
+}
+
 int main(int argc, char** argv) {
   const char* vectors = argc > 1 ? argv[1] : "test/fixtures/hpack-vectors.txt";
   hpackVectors(vectors);
   hpackUnits();
+  encoderTable();
   sessionBasics();
   sessionFlowControl();
   sessionErrors();
@@ -2472,6 +3375,8 @@ int main(int argc, char** argv) {
   sessionReservedBodies();
   sessionHeldHeads();
   sessionCookieAndAuthority();
+  sessionCalls();
+  sessionIntake();
 
   if (failures) {
     std::fprintf(stderr, "%d of %d checks failed\n", failures, checks);

@@ -35,6 +35,8 @@
 #include <string_view>
 #include <vector>
 
+#include "grpc.h"
+#include "intake.h"
 #include "qpack.h"
 #include "request_head.h"
 
@@ -131,6 +133,8 @@ struct Settings : HeadLimits {
   // connection: what may arrive before the session gives any of it back.
   uint64_t streamWindow = 1u << 20;
   uint64_t connectionWindow = 8u << 20;
+  // gRPC calls and the longest message of one, as in h2::Settings.
+  size_t grpcMaxMessage = 0;
 };
 
 // Bytes on their way to the client. QUIC keeps a pointer to what it has sent
@@ -159,6 +163,7 @@ struct Stream : RequestHead {
   bool incremental = false;    // RFC 9218 4.2
   bool reprioritized = false;  // a PRIORITY_UPDATE has said what it is: the request's own header does not any more
   uint8_t priorities = 0;      // `priority` fields of the request that were read
+  bool arriving = false;       // has a body to come, and is counted for it (Session::turns_)
   bool headSeen = false;       // the HEADERS of the request were taken
   bool trailersSeen = false;   // ...and its trailers: nothing but unknown frames may follow
   bool remoteClosed = false;   // the request is whole
@@ -174,6 +179,16 @@ struct Stream : RequestHead {
   bool blocked = false;        // the client's stream window is spent
   bool queued = false;         // on a ready list
   bool gone = false;           // QUIC is done with it; it goes when no event names it
+  // A gRPC call, and one whose messages the host takes as they come (`body`
+  // is then what it has not taken, `complete` bytes of it whole messages): as
+  // in h2::StreamState.
+  bool call = false;
+  bool streamed = false;
+  bool readDue = false;        // the host is about to be told that there is more, or that there will be none
+  uint32_t tooLong = 0;
+  uint64_t begun = 0;
+  size_t complete = 0;
+  uint64_t came = 0;           // bytes of `body` in all
   uint8_t events = 0;          // Session::Event entries that name it
   uint8_t part[16];
   uint64_t left = 0;           // payload bytes of the current frame still to come
@@ -185,7 +200,8 @@ struct Stream : RequestHead {
   size_t bodyIn = 0;
   size_t headHeld = 0;
   uint64_t credit = 0;         // request bytes taken and not yet given back to the stream's window
-  uint64_t openedAt = 0;       // when the client opened it, or was told to end it (ms)
+  uint64_t since = 0;          // when the client opened it (ms)
+  uint64_t openedAt = 0;       // ...or was told to end it
   std::string hold;            // a HEADERS payload that is still arriving
 
   // The response: chunks not yet acknowledged, in order. `cur` is where the
@@ -264,6 +280,9 @@ struct Host {
   void (*dispatch)(void* user, Stream& st) = nullptr;
   void (*aborted)(void* user, void* held) = nullptr;
   void (*writable)(void* user, void* held) = nullptr;
+  // As in h2::Host, the first of them from inside onData().
+  bool (*streams)(void* user, const Stream& st) = nullptr;
+  void (*readable)(void* user, void* held) = nullptr;
   // Optional: asked before each request. One that is kept is offered again at
   // the next deliver(). With Hold::Behind two kinds are handed over all the
   // same (RFC 9218 10): a request that is more urgent than everything there is
@@ -304,8 +323,8 @@ struct Span {
 class Session {
  public:
   Session(const Settings& local, Host host, Transport transport, StreamPool& pool)
-      : local_(local), host_(host), transport_(transport), pool_(pool), head_(local_, /*sameHost=*/true), qpack_(local.qpackMaxTableCapacity),
-        creditStep_(std::clamp<uint64_t>(local.streamWindow / 2, 1, kCreditStep)) {}
+      : local_(local), host_(host), transport_(transport), pool_(pool), head_(headLimits(local_), /*sameHost=*/true), qpack_(local.qpackMaxTableCapacity),
+        turns_(local.streamWindow, maxBuffered(), longestBody()), creditStep_(std::clamp<uint64_t>(local.streamWindow / 2, 1, kCreditStep)) {}
   // The transport is gone: QUIC says nothing of the streams it takes down with
   // a connection, so they are all let go of here. The host has been told of
   // the requests it held before this (forEachHeld).
@@ -403,7 +422,10 @@ class Session {
       Stream& st = *e.st;
       switch (e.kind) {
         case Event::kRequest:
-          if (dead_ || parted_ || st.gone || st.cut) {  // given up before the host heard of it: it never does
+          // Given up before the host heard of it, or (a call that is handed
+          // over with its head) answered by the session for what came behind
+          // that: it never does.
+          if (dead_ || parted_ || st.gone || st.cut || st.ended) {
             discard(st);
             break;
           }
@@ -412,7 +434,8 @@ class Session {
             events_[i].st = nullptr;
             continue;
           }
-          handOver(st);
+          if (!st.streamed) handOver(st);
+          else headGone(st);
           st.dispatched = true;
           host_.dispatch(host_.user, st);
           break;
@@ -426,6 +449,10 @@ class Session {
             st.wantDrain = false;
             host_.writable(host_.user, st.user);
           }
+          break;
+        case Event::kReadable:
+          st.readDue = false;
+          if (!dead_ && !parted_ && st.user != nullptr && host_.readable) host_.readable(host_.user, st.user);
           break;
       }
       events_[i].st = nullptr;  // (done with: it may be another request's before this returns)
@@ -452,7 +479,7 @@ class Session {
       st->kind = Stream::Kind::Untyped;
       return st;
     }
-    st->openedAt = nowMs;
+    st->since = st->openedAt = nowMs;
     requests_++;
     unfinished_++;
     if (id > lastRequest_) lastRequest_ = id;
@@ -487,7 +514,7 @@ class Session {
         stopped_--;
       }
       if (st.remoteClosed) return;
-      if (!calm(kCostReset)) return;
+      if (!calm_.gaveUp(st.since, now_)) return connectionError(kExcessiveLoad);
       st.read = Stream::Read::Off;
       // The request can never be complete, so there is nothing to answer.
       if (!st.ended) cutOurSide(st, kRequestCancelled);
@@ -506,7 +533,7 @@ class Session {
       return connectionError(kClosedCriticalStream);
     }
     if (st.kind != Stream::Kind::Request || st.cut || st.finSent) return;
-    if (!calm(kCostReset)) return;
+    if (!calm_.gaveUp(st.since, now_)) return connectionError(kExcessiveLoad);
     cutOff(st);
     givenUp(st);
     // A request that is still arriving has nobody to go to either.
@@ -548,7 +575,7 @@ class Session {
       requests_--;
       if (st.stopped) stopped_--;
       leave(st);
-      if (!st.ended) givenUp(st);  // reset from both sides
+      givenUp(st);  // reset from both sides (one the host has ended is not its own any more)
     }
     if (&st == control_) control_ = nullptr;
     if (&st == decoder_) decoder_ = nullptr;
@@ -660,7 +687,7 @@ class Session {
     room(st, static_cast<size_t>(w - head) + section.size());
     append(st, head, static_cast<size_t>(w - head));
     append(st, section.data(), section.size());
-    if (end) st.ended = true;
+    if (end) answered(st);
     ready(st);
     if (end) release(st);
   }
@@ -684,7 +711,7 @@ class Session {
       append(st, data, static_cast<size_t>(d - data));
       append(st, body, bodyLen);
     }
-    st.ended = true;
+    answered(st);
     ready(st);
     release(st);
   }
@@ -704,11 +731,48 @@ class Session {
       append(st, head, static_cast<size_t>(w - head));
       append(st, data, len);
     }
-    if (end) st.ended = true;
+    if (end) answered(st);
     ready(st);
     if (end) release(st);
     return st.unsent;
   }
+
+  // One message of a call, with its prefix, as one DATA frame. As sendData.
+  uint64_t sendMessage(Stream& st, bool compressed, const char* data, size_t len) {
+    if (st.cut || st.ended) return 0;
+    char head[1 + 8 + grpc::kPrefix];
+    char* w = putVarint(head, kFrameData);
+    w = putVarint(w, grpc::kPrefix + len);
+    grpc::putPrefix(w, compressed, static_cast<uint32_t>(len));
+    w += grpc::kPrefix;
+    room(st, static_cast<size_t>(w - head) + len);
+    append(st, head, static_cast<size_t>(w - head));
+    if (len != 0) append(st, data, len);
+    ready(st);
+    return st.unsent;
+  }
+
+  // As h2::Session: what a streamed call has sent, whole messages; whether
+  // that was the last of it, and whether it stopped in the middle of one.
+  void take(Stream& st, std::string& out) {
+    out.clear();
+    if (st.complete == 0) return;
+    const size_t n = st.complete;
+    if (n == st.body.size()) {
+      out.swap(st.body);
+      st.body.clear();
+    } else {
+      out.assign(st.body, 0, n);
+      st.body.erase(0, n);
+    }
+    st.complete = 0;
+    untaken_ -= n;
+    countBody(st);
+    creditStreamed(st);
+    creditConnection(/*shed=*/false);
+  }
+  static bool drained(const Stream& st) { return (st.remoteClosed || st.cut) && st.complete == 0; }
+  static bool truncated(const Stream& st) { return st.remoteClosed && st.body.size() != st.complete; }
 
   // As for HTTP/2: the host keeps the request past dispatch(), and is done
   // with it.
@@ -748,6 +812,7 @@ class Session {
   // cut off, not one that ended.
   void reset(Stream& st, uint64_t code) {
     release(st);
+    unwanted(st);
     if (st.cut || st.finSent) return;
     cutOff(st);
     transport_.reset(transport_.user, st.id, code);
@@ -799,19 +864,37 @@ class Session {
     return false;
   }
 
+  // As h2::Session::turn.
+  bool waitsForTurn() const { return turns_.waiting() || shedDue_; }
+  void turn(uint64_t nowMs) {
+    if (dead_) return;
+    now_ = std::max(now_, nowMs);
+    if (turns_.again(/*late=*/true)) creditWaiting();
+    if (shedDue_) {
+      shedDue_ = false;
+      creditConnection();
+    }
+  }
+
   // Requests that have been arriving for longer than `budgetMs`, however
   // steadily, are answered 408 and read no further: a client can keep the
   // connection itself alive for as long as it likes. One that then does not
   // end the stream for as long again has the connection closed (error()): the
-  // transport can be holding a window's worth of its bytes. True when there is
-  // something to send.
+  // transport can be holding a window's worth of its bytes. Of a call whose
+  // messages are taken as they come it is each message that is held to it
+  // (h2::Session::expire). True when there is something to send.
   bool expire(uint64_t nowMs, uint64_t budgetMs) {
     if (unfinished_ + stopped_ == 0 || dead_) return false;
     now_ = std::max(now_, nowMs);
     bool any = false;
     for (Stream* st = live_; st != nullptr && !dead_;) {
       Stream* const older = st->liveNext;
-      if (st->kind == Stream::Kind::Request && now_ - st->openedAt > budgetMs) {
+      if (st->kind == Stream::Kind::Request && st->streamed && !st->stopped) {
+        if (st->begun != 0 && !st->remoteClosed && now_ - st->begun > budgetMs && st->credit < local_.streamWindow && credit_ < local_.connectionWindow) {
+          cancel(*st, kRequestCancelled);
+          any = true;
+        }
+      } else if (st->kind == Stream::Kind::Request && now_ - st->openedAt > budgetMs) {
         if (st->stopped) {
           connectionError(kExcessiveLoad);
         } else if (!st->remoteClosed) {
@@ -840,6 +923,8 @@ class Session {
   // room set aside for their bodies; and all the session holds in buffers for
   // its peer.
   size_t arriving() const { return reserved_ + holdBytes_ + headsHeld_; }
+  // As h2::Session: of the bodies, by content, what is for the client to complete.
+  size_t unfinished() const { return buffered_; }
   size_t memory() const { return arriving() + chunkBytes_ + qpack_.memory(); }
   // Moves with every byte the client sends on a stream.
   uint64_t received() const { return received_; }
@@ -847,7 +932,7 @@ class Session {
  private:
   // One thing the host is to be told (deliver()).
   struct Event {
-    enum Kind : uint8_t { kRequest, kAborted, kWritable };
+    enum Kind : uint8_t { kRequest, kAborted, kWritable, kReadable };
     Stream* st;
     Kind kind;
   };
@@ -902,6 +987,7 @@ class Session {
   void onRequestData(Stream& st, const uint8_t* p, size_t n, bool fin) {
     const uint8_t* const end = p + n;
     st.credit += n;
+    if (st.arriving) turns_.came(st.id, n, now_);
     while (p < end) {
       switch (st.read) {
         case Stream::Read::Frame: {
@@ -936,8 +1022,18 @@ class Session {
         }
         case Stream::Read::Data: {
           const size_t take = std::min<size_t>(static_cast<size_t>(end - p), static_cast<size_t>(st.left));
-          if (st.body.size() + take > local_.maxBodySize) return refuse(st, 413);
-          body(st, p, take);
+          if (!st.streamed) {
+            if (st.body.size() + take > bodyLimit(st)) return refuseBody(st, st.body.size() + take - (st.call ? grpc::kPrefix : 0));
+            body(st, p, take);
+            // (One that is too long is not waited for: its length comes first.)
+            if (st.call && st.body.size() >= grpc::kPrefix) {
+              if (const uint32_t length = grpc::messageLength(st.body.data()); length > local_.grpcMaxMessage) return refuseBody(st, length);
+            }
+          } else if (st.tooLong == 0) {
+            body(st, p, take);
+          } else {
+            st.came += take;  // (read past: nothing more of it is wanted, and the host knows)
+          }
           p += take;
           st.left -= take;
           if (st.left == 0) st.read = Stream::Read::Frame;
@@ -954,6 +1050,7 @@ class Session {
           return;  // given up: what still comes is of no interest
       }
     }
+    if (st.streamed) [[unlikely]] callBytes(st);
     if (fin) return requestEnd(st);
     if (st.expectContinue && !st.continued && st.headSeen) {  // it waits to be told to send the body
       st.continued = true;
@@ -962,10 +1059,81 @@ class Session {
       qpack::encodeStatus(block, 100);
       sendHeaders(st, block, /*end=*/false);
     }
-    if (st.credit >= creditStep_) {
-      transport_.creditStream(transport_.user, st.id, st.credit);
-      st.credit = 0;
+    credit(st);
+  }
+
+  // The response is complete.
+  void answered(Stream& st) {
+    st.ended = true;
+    if (st.dispatched) calm_.answered();
+    unwanted(st);
+  }
+  // The host is done with a request, and takes no more of it. A call whose
+  // messages are taken as they come may still be arriving: the client is told
+  // to stop (4.1), and what there is that nobody took is let go of.
+  void unwanted(Stream& st) {
+    if (!st.streamed) return;
+    if (!st.remoteClosed) {
+      st.read = Stream::Read::Off;
+      leave(st);
+      stop(st, kNoError);
+    } else {
+      discard(st);
     }
+    creditConnection(/*shed=*/false);
+  }
+
+  // ---- calls whose messages the host takes as they come (h2::Session says
+  // why each of these is as it is) ----
+
+  void callBytes(Stream& st) {
+    if (st.tooLong != 0) return;
+    const size_t had = st.complete;
+    const bool fits = grpc::advance(st.body, st.complete, local_.grpcMaxMessage, st.tooLong);
+    if (st.complete != had) {
+      less(st, st.complete - had);
+      untaken_ += st.complete - had;
+      turns_.pass(st.id);
+    }
+    if (!fits) {
+      less(st, st.body.size() - st.complete);
+      st.body.resize(st.complete);
+      readable(st);
+    }
+    if (st.body.size() == st.complete) st.begun = 0;
+    else if (st.begun == 0 || st.complete != had) st.begun = std::max<uint64_t>(now_, 1);
+    if (had == 0 && st.complete != 0) readable(st);
+  }
+  void readable(Stream& st) {
+    if (st.readDue) return;
+    st.readDue = true;
+    event(st, Event::kReadable);
+  }
+  void creditStreamed(Stream& st) {
+    if (st.remoteClosed || st.cut || st.tooLong != 0 || st.credit <= st.complete) return;
+    const uint64_t due = st.credit - st.complete;
+    if (due < creditStep_ || !turns_.give(st.id, due, buffered_, now_)) return;
+    transport_.creditStream(transport_.user, st.id, due);
+    st.credit -= due;
+    if (st.begun != 0) st.begun = std::max<uint64_t>(now_, 1);
+  }
+  // What a request has used of its window is given back, unless others have
+  // their turn (Turns). (Before its head is in, or behind a body that is not
+  // wanted, nobody has one.)
+  void credit(Stream& st) {
+    if (st.streamed) return creditStreamed(st);
+    if (st.credit < creditStep_) return;
+    if (st.arriving && !turns_.give(st.id, st.credit, buffered_, now_)) return;
+    transport_.creditStream(transport_.user, st.id, st.credit);
+    st.credit = 0;
+  }
+  MORO_NOINLINE void creditWaiting() {
+    std::vector<Stream*> waiting;
+    for (Stream* st = live_; st != nullptr; st = st->liveNext) {
+      if (st->arriving) waiting.push_back(st);
+    }
+    std::sort(waiting.begin(), waiting.end(), [](const Stream* a, const Stream* b) { return a->id < b->id; });
+    for (Stream* st : waiting) credit(*st);
   }
 
   // Type and length of the next frame. False when they are not all there: the
@@ -1085,14 +1253,26 @@ class Session {
       refuse(st, verdict);
       return false;
     }
+    if (local_.grpcMaxMessage != 0) {
+      st.call = grpc::isCall(st.method, st.headers);
+      if (st.call && host_.streams != nullptr) st.streamed = host_.streams(host_.user, st);
+      if (!st.streamed && st.declared > 0 && static_cast<uint64_t>(st.declared) > bodyLimit(st)) {
+        refuseBody(st, static_cast<uint64_t>(st.declared) - std::min<uint64_t>(static_cast<uint64_t>(st.declared), st.call ? grpc::kPrefix : 0));
+        return false;
+      }
+    }
     st.headHeld = st.headers.retained() + st.path.capacity() + st.query.capacity();
     headsHeld_ += st.headHeld;
+    st.arriving = true;
+    turns_.began();
+    turns_.came(st.id, st.credit, now_);  // (its head is in the window too)
     // Room for a small declared body at once; a larger one waits for part of
     // it to arrive (body()).
-    if (st.declared > 0 && static_cast<uint64_t>(st.declared) <= kReserveAtOnce) {
+    if (st.declared > 0 && !st.streamed && static_cast<uint64_t>(st.declared) <= kReserveAtOnce) {
       st.body.reserve(static_cast<size_t>(st.declared));
       countBody(st);
     }
+    if (st.streamed) event(st, Event::kRequest);
     return true;
   }
 
@@ -1104,10 +1284,11 @@ class Session {
     if (!st.headSeen) return cancel(st, kRequestIncomplete);  // 4.1
     st.read = Stream::Read::Off;
     whole(st);
-    if (st.declared >= 0 && static_cast<uint64_t>(st.declared) != st.body.size()) {
+    if (st.declared >= 0 && static_cast<uint64_t>(st.declared) != st.came) {
       malformed(st);  // 4.1.2: the lengths must agree
       return;
     }
+    if (st.streamed) return readable(st);
     event(st, Event::kRequest);
   }
 
@@ -1118,22 +1299,24 @@ class Session {
   void body(Stream& st, const uint8_t* p, size_t n) {
     const size_t need = st.body.size() + n;
     if (need > st.body.capacity() ||
-        (st.declared > 0 && static_cast<size_t>(st.declared) > st.body.capacity() &&
+        (st.declared > 0 && !st.streamed && static_cast<size_t>(st.declared) > st.body.capacity() &&
          need >= static_cast<size_t>(st.declared) / kReserveShare)) {
       const size_t cap = st.body.capacity();
-      size_t target = need > cap && need >= kGrowFrom ? std::bit_ceil(std::max(need, 2 * cap)) : 0;
-      if (st.declared > 0) {
-        const size_t declared = static_cast<size_t>(st.declared);
-        if (declared >= need && declared <= local_.maxBodySize && need >= declared / kReserveShare &&
-            reserved_ - st.bodyHeld + declared <= maxBuffered()) {
-          target = declared;
-        }
+      size_t target = need > cap && need >= kGrowFrom ? std::bit_ceil(std::max(need, cap + 1)) : 0;
+      size_t whole = 0;
+      if (st.call && st.body.size() - st.complete >= grpc::kPrefix) {
+        const size_t length = grpc::messageLength(st.body.data() + st.complete);
+        if (length <= local_.grpcMaxMessage) whole = st.complete + grpc::kPrefix + length;
+      } else if (st.declared > 0 && !st.streamed && static_cast<uint64_t>(st.declared) <= bodyLimit(st)) {
+        whole = static_cast<size_t>(st.declared);
       }
+      if (whole >= need && need >= whole / kReserveShare && reserved_ - st.bodyHeld + whole <= maxBuffered()) target = whole;
       if (target > cap) st.body.reserve(target);
     }
     st.body.append(reinterpret_cast<const char*>(p), n);
     buffered_ += n;
     st.bodyIn += n;
+    st.came += n;
     countBody(st);
   }
   void countBody(Stream& st) {
@@ -1142,12 +1325,26 @@ class Session {
     st.bodyHeld = st.body.capacity();
   }
 
+  // The head of a streamed call is the host's; what comes of its body stays
+  // here until it is taken.
+  void headGone(Stream& st) {
+    headsHeld_ -= st.headHeld;
+    st.headHeld = 0;
+  }
   // What the request has brought is the host's from here on, or nobody's.
   void handOver(Stream& st) {
     reserved_ -= st.bodyHeld;
     buffered_ -= st.bodyIn;
+    untaken_ -= st.complete;
     headsHeld_ -= st.headHeld;
-    st.bodyHeld = st.bodyIn = st.headHeld = 0;
+    st.bodyHeld = st.bodyIn = st.complete = st.headHeld = 0;
+    turns_.eased();
+  }
+  // Bytes of a call's body that are no longer for the client to complete.
+  void less(Stream& st, size_t n) {
+    buffered_ -= n;
+    st.bodyIn -= n;
+    turns_.eased();
   }
   // It will not reach the host: given back now, not when the client is done
   // with the stream, which can be never.
@@ -1166,6 +1363,9 @@ class Session {
   void whole(Stream& st) {
     st.remoteClosed = true;
     unfinished_--;
+    if (!st.arriving) return;
+    st.arriving = false;
+    turns_.ended(st.id, st.credit);
   }
   // A request that is given up before it is whole, by either side: what it
   // brought is let go of, and the client's encoder learns that no field
@@ -1178,29 +1378,49 @@ class Session {
   }
 
   // Give the connection's window back what has been read - held back while
-  // more request body is buffered than the session holds at once (as
-  // h2::Session::creditConnection), that of requests kept back from the host
-  // included. A connection whose window is spent that way would never move
-  // again, so the newest of the requests the host does not have are given up
-  // until the rest fit.
-  void creditConnection() {
-    if (credit_ == 0 || dead_) return;
+  // more request body is buffered than the session holds at once, or more is
+  // whole and not taken (as h2::Session::creditConnection), that of requests
+  // kept back from the host included. A connection whose window is spent that
+  // way would never move again, so the newest of the requests the host does
+  // not have are given up until the rest fit, and then of the calls it has.
+  void creditConnection(bool shed = true) {
+    if (dead_) return;
+    if (turns_.again()) [[unlikely]] creditWaiting();
+    if (credit_ == 0 || untaken_ > maxBuffered()) return;
     if (buffered_ > maxBuffered()) {
       if (credit_ < local_.connectionWindow / 2) return;
+      if (!shed) {
+        shedDue_ = true;
+        return;
+      }
       shedBuffered();
       if (buffered_ > maxBuffered()) return;
     }
     transport_.creditConnection(transport_.user, credit_);
     credit_ = 0;
   }
+  size_t longestBody() const {
+    return std::max(local_.maxBodySize, local_.grpcMaxMessage != 0 ? local_.grpcMaxMessage + grpc::kPrefix : 0);
+  }
   size_t maxBuffered() const {
-    return std::max<size_t>(2 * local_.maxBodySize, static_cast<size_t>(local_.connectionWindow) * 4);
+    return std::max<size_t>(2 * longestBody(), static_cast<size_t>(local_.connectionWindow) * 4);
+  }
+  // As in h2::Session.
+  static HeadLimits headLimits(const Settings& s) {
+    HeadLimits l = s;
+    if (s.grpcMaxMessage != 0) l.maxBodySize = SIZE_MAX;
+    return l;
+  }
+  size_t bodyLimit(const Stream& st) const {
+    return st.call ? local_.grpcMaxMessage + grpc::kPrefix : local_.maxBodySize;
   }
   void shedBuffered() {
-    for (Stream* st = live_; st != nullptr && buffered_ > maxBuffered();) {  // (the newest first)
-      Stream* const older = st->liveNext;
-      if (st->bodyIn != 0) cancel(*st, kRequestRejected);
-      st = older;
+    for (const bool held : {false, true}) {
+      for (Stream* st = live_; st != nullptr && buffered_ > maxBuffered();) {  // (the newest first)
+        Stream* const older = st->liveNext;
+        if (st->bodyIn != 0 && st->dispatched == held) cancel(*st, held ? kExcessiveLoad : kRequestRejected);
+        st = older;
+      }
     }
   }
 
@@ -1211,7 +1431,7 @@ class Session {
     if (!st.remoteClosed) {
       stop(st, code);
       leave(st);
-    } else if (!st.dispatched) {
+    } else if (!st.dispatched || st.streamed) {
       discard(st);
     }
     st.read = Stream::Read::Off;
@@ -1236,17 +1456,34 @@ class Session {
   // 4.1.2: a stream error. It costs what a request the client gave up costs:
   // the server's work was for nothing either way.
   bool malformed(Stream& st) {
-    if (calm(kCostReset)) cancel(st, kMessageError);
+    if (calm(Calm::kCostReset)) cancel(st, kMessageError);
     return false;
   }
 
   // A request refused before it reaches the host (431, 413, 414, 408): a
   // response with no body, and the client is told to stop sending (4.1).
   void refuse(Stream& st, int status) {
+    // (A call the host was given with its head, and what is wrong is in its
+    // trailers: the answer is the host's to give, and may be on its way.)
+    if (st.dispatched) return cancel(st, kExcessiveLoad);
     std::string block;
     qpack::encodePrefix(block);
     qpack::encodeStatus(block, status);
     qpack::encodeField(block, "content-length", "0");
+    refuseWith(st, block);
+  }
+  // One whose body, or of a call whose message, is longer than it may be.
+  void refuseBody(Stream& st, uint64_t size) {
+    if (!st.call) return refuse(st, 413);
+    std::string block;
+    qpack::encodePrefix(block);
+    qpack::encodeStatus(block, 200);
+    qpack::encodeField(block, "content-type", "application/grpc");
+    qpack::encodeField(block, "grpc-status", std::to_string(grpc::kResourceExhausted));
+    qpack::encodeField(block, "grpc-message", grpc::tooLongText(size, local_.grpcMaxMessage));
+    refuseWith(st, block);
+  }
+  void refuseWith(Stream& st, const std::string& block) {
     st.read = Stream::Read::Off;
     if (!st.remoteClosed) {
       leave(st);
@@ -1670,12 +1907,16 @@ class Session {
     st.headSeen = st.trailersSeen = st.remoteClosed = st.dispatched = false;
     st.ended = st.finSent = st.cut = st.stopped = st.blocked = st.gone = false;
     st.drainDue = st.abortDue = st.continued = false;
+    st.call = st.streamed = st.readDue = st.arriving = false;
+    st.tooLong = 0;
+    st.begun = 0;
+    st.came = 0;
     st.inlineUsed = false;
     st.events = 0;
     st.left = 0;
     st.frameType = 0;
     st.credit = 0;
-    st.openedAt = 0;
+    st.since = st.openedAt = 0;
     st.hold.clear();
     st.first = st.last = st.cur = nullptr;
     st.curOff = st.firstAcked = 0;
@@ -1697,28 +1938,13 @@ class Session {
     pool_.give(&st);
   }
 
-  // The budget for making the server work for nothing, as the HTTP/2 session
-  // keeps it (h2::Session::calm): opening requests only to give them up is
-  // the same attack here (CVE-2023-44487).
+  // As h2::Session::calm.
   bool calm(uint32_t cost) {
-    if (now_ > calmAt_) {
-      const uint64_t gained = (now_ - calmAt_) * kCalmRate / 1000;
-      if (gained > 0) {
-        calm_ = static_cast<uint32_t>(std::min<uint64_t>(kCalmBurst, calm_ + gained));
-        calmAt_ = now_;
-      }
-    }
-    if (calm_ < cost) {
-      connectionError(kExcessiveLoad);
-      return false;
-    }
-    calm_ -= cost;
-    return true;
+    if (calm_.spend(cost, now_)) return true;
+    connectionError(kExcessiveLoad);
+    return false;
   }
 
-  static constexpr uint32_t kCalmBurst = 2000;
-  static constexpr uint32_t kCalmRate = 200;  // per second
-  static constexpr uint32_t kCostReset = 4;
   static constexpr size_t kMaxPriority = 64;  // bytes of a priority field value that are looked at
   static constexpr size_t kMaxEarly = 16;     // PRIORITY_UPDATEs kept for requests that have not come yet
   static constexpr size_t kKeepBuffer = 8 * 1024;
@@ -1739,6 +1965,8 @@ class Session {
   HeadReader head_;
   qpack::Decoder qpack_;
   qpack::DecoderStream theirAcks_;
+  Calm calm_;
+  Turns turns_;
   const uint64_t creditStep_;
 
   List ready_[17];
@@ -1763,6 +1991,7 @@ class Session {
   bool goawayDue_ = false;
   bool parted_ = false;
   bool dead_ = false;
+  bool shedDue_ = false;    // creditConnection
   uint64_t error_ = 0;
   uint64_t maxPushId_ = 0;
   uint64_t theirGoaway_ = UINT64_MAX;
@@ -1777,7 +2006,8 @@ class Session {
   uint64_t credit_ = 0;     // bytes read and not yet given back to the connection's window
   uint64_t received_ = 0;   // stream bytes the client has sent
   // Of requests the host does not have: still arriving, or kept back from it.
-  size_t buffered_ = 0;     // bytes of their bodies
+  size_t buffered_ = 0;     // bytes of their bodies (of a call the host has, those of the message that is not whole)
+  size_t untaken_ = 0;      // whole messages of such calls that the host has not taken
   size_t reserved_ = 0;     // ...and the capacity set aside for those
   size_t headsHeld_ = 0;    // their heads, by storage
   size_t holdBytes_ = 0;    // HEADERS payloads still arriving
@@ -1789,8 +2019,6 @@ class Session {
   uint64_t acked_ = 0;      // ...and done with: acknowledged, or gone with their stream
 
   uint64_t now_ = 0;
-  uint64_t calmAt_ = 0;
-  uint32_t calm_ = kCalmBurst;
 };
 
 }  // namespace h3

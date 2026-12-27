@@ -45,6 +45,9 @@ enum class Method : uint8_t {
   HEAD = 5,
   OPTIONS = 6,
   OTHER = 7,
+  // Not a method: a POST that is a gRPC call (grpc.h), on a server that takes
+  // them (HttpLimits::grpcMaxMessage). No parser says so.
+  CALL = 8,
 };
 
 struct Header {
@@ -164,6 +167,15 @@ struct Http2Options {
   uint32_t maxFrameSize = 0;          // 16,384
   uint32_t maxHeaderListSize = 0;     // maxHeadSize
   uint32_t headerTableSize = 0;       // 4,096
+  // Zero: never. A client that has sent nothing for this long is asked for a
+  // sign of life (PING, RFC 9113 6.7), and is taken for gone if none comes
+  // within the second. A connection that is older than maxConnectionAgeMs is
+  // told to open no more requests (GOAWAY) and closed when those it has are
+  // done, or when the grace is over.
+  uint32_t pingIntervalMs = 0;
+  uint32_t pingTimeoutMs = 20000;
+  uint32_t maxConnectionAgeMs = 0;
+  uint32_t maxConnectionAgeGraceMs = 0;
 };
 
 // HTTP/3 (quic.h, http3.h), opt-in via serve() options.http3: beside the TLS
@@ -239,6 +251,10 @@ struct HttpLimits {
   PmdOptions wsDeflate{};
   Http2Options http2{};
   Http3Options http3{};
+  // gRPC (Server, "gRPC"): a POST with its content type, over HTTP/2 or
+  // HTTP/3, is a call, and no message of one may be longer than this. 0: no
+  // calls here, such a request is one like any other.
+  size_t grpcMaxMessage = 0;
 };
 
 // Limits for a default-constructed parser. Servers pass their own HttpLimits,

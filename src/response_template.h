@@ -24,6 +24,8 @@
 #include <utility>
 #include <vector>
 
+#include "hpack_encoder.h"
+
 namespace moro {
 namespace engine {
 
@@ -31,12 +33,15 @@ struct ResponseTemplate {
   int status = 200;
   long long customCL = -1;  // app-supplied Content-Length (honoured on HEAD/bodyless only)
   std::string headers;      // app header block; never contains Content-Length
-  // The same status and headers as an HTTP/2 header block (HPACK), built the
-  // first time the template answers an HTTP/2 request. The engine's encoder
-  // keeps no per-connection state, so one block serves every connection.
-  mutable std::string h2Block;
-  // ...and as an HTTP/3 field section (QPACK), in the same way.
+  // The same headers as the fields an HTTP/2 connection is told once and
+  // reminded of from then on (hpack_encoder.h), made the first time the
+  // template answers an HTTP/2 request.
+  mutable std::vector<h2::Field> h2Fields;
+  mutable bool h2Made = false;
+  // The status and the headers as an HTTP/3 field section (QPACK), in the
+  // same way.
   mutable std::string h3Block;
+  mutable std::string h3Fields;  // ...and the headers alone, for one that is sent behind a body
   // The HTTP/1 head up to and including "Content-Length: " - status line,
   // Date, the header block - as it is on the wire for a response that has a
   // body length: rebuilt when the server's Date cache ticks (`headAt` is the

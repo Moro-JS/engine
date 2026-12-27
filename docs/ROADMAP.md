@@ -29,9 +29,9 @@ knowledge), the engine's own implementation.
 
 - **HTTP/2** — shipped in 1.1.19 (`src/http2.h`, serve option `http2`). It was
   planned as a vendored nghttp2; it is the engine's own instead, in one
-  header: no third-party code to track, and a stateless HPACK encoder that
-  lets a prepared response's header block be built once and replayed on every
-  connection. h2spec 146/146 over TLS. Still to come there: WebSocket over
+  header: no third-party code to track. Since 1.4.2 (`src/hpack_encoder.h`)
+  the fields of a prepared response are known to every connection by a number,
+  and sent in full only the first time. h2spec 146/146 over TLS. Still to come there: WebSocket over
   HTTP/2 (RFC 8441), RFC 9218 priorities.
 - **HTTP/3** — shipped in 1.4.0 (serve option `http3`): HTTP/3 and QPACK are
   the engine's own (`src/http3.h`, `src/qpack.h`), the QUIC under them is
@@ -39,6 +39,11 @@ knowledge), the engine's own implementation.
   workflow of its own. h3spec 85/85. RFC 9218 priorities are followed. Still to
   come there: WebSocket over HTTP/3 (RFC 9220), and handing a connection
   between the processes of a cluster. 0-RTT is left out on purpose.
+- **gRPC** — shipped in 1.4.2 (`src/grpc.h`, serve option `grpc`): what is
+  the same for every call, in the engine; services and messages are the
+  framework's. Not there: compression of messages (handed over as they came,
+  with the name of it), the client certificate of a call, gRPC-Web (it arrives
+  as the plain request it is).
 - **BoringSSL** — shipped in 1.1.20 as the default TLS library, as first
   planned for M3 (below), but linked from a pinned upstream snapshot rather
   than vendored, and with the binary on node's OpenSSL kept beside it

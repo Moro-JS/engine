@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -41,9 +42,13 @@
 using namespace moro::engine;
 using namespace moro::engine::h3;
 
-#define CHECK(c)   \
-  do {             \
-    if (!(c)) __builtin_trap(); \
+// (Not a trap: on arm64 that is a signal libFuzzer does not catch, and the input is lost.)
+#define CHECK(c)                                                     \
+  do {                                                               \
+    if (!(c)) {                                                      \
+      std::fprintf(stderr, "CHECK %s:%d: %s\n", __FILE__, __LINE__, #c); \
+      std::abort();                                                  \
+    }                                                                \
   } while (0)
 #include "../http3_wire.h"
 
@@ -57,6 +62,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     settings.maxUriSize = 60;
   }
   if (how & 16) settings.qpackMaxTableCapacity = 0;
+  settings.grpcMaxMessage = (how & 2) ? 300 : 100000;  // (of the calls among the requests: operation 4)
   if (how & 32) {
     settings.streamWindow = 100;
     settings.connectionWindow = 3000;
@@ -96,6 +102,12 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   w.onRequest = [&](Stream& st) {
     CHECK(!letGo);
     for (size_t i = 0; i < st.headerCount; i++) seen += st.headers[i].name.size() + st.headers[i].value.size();
+    if (st.streamed) {
+      if (called()) return;
+      w.s->hold(st, &st);
+      held.push_back(&st);
+      return;
+    }
     switch ((how >> 2) & 3) {
       case 0: w.s->respond(st, head, st.body.data(), st.body.size()); called(); return;
       case 1: w.s->sendHeaders(st, head, true); called(); return;
@@ -113,6 +125,11 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   };
   w.onWritable = [&](void* h) {
     CHECK(std::find(held.begin(), held.end(), static_cast<Stream*>(h)) != held.end());
+    called();
+  };
+  w.onStreams = [](const Stream& st) { return st.path == "/s"; };
+  w.onReadable = [&](void* h) {
+    CHECK(!letGo && std::find(held.begin(), held.end(), static_cast<Stream*>(h)) != held.end());
     called();
   };
   if (how & 64) {
@@ -156,9 +173,10 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         at += at < size;
         std::string s;
         qpack::encodePrefix(s);
-        for (const auto& [n, v] : Fields{{":method", (arg & 1) ? "POST" : "GET"}, {":scheme", "https"}, {":authority", "a"}, {":path", "/x"}}) {
+        for (const auto& [n, v] : Fields{{":method", (arg & 1) ? "POST" : "GET"}, {":scheme", "https"}, {":authority", "a"}, {":path", (arg & 8) ? "/s" : "/x"}}) {
           qpack::encodeField(s, n, v);
         }
+        if ((arg & 5) == 5) qpack::encodeField(s, "content-type", "application/grpc");  // a call; to "/s", one that is taken as it comes
         const std::string more = bytesOf(arg >> 2);
         qpack::encodeField(s, (arg & 2) ? "content-length" : "priority", more);
         w.send(request(op), frame(kFrameHeaders, s));
@@ -191,6 +209,21 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         at += at < size;
         if (!held.empty()) {
           Stream* st = held[(op >> 4) % held.size()];
+          if (st->streamed) {
+            std::string got;
+            w.s->take(*st, got);
+            for (size_t in = 0; in < got.size();) {
+              CHECK(got.size() - in >= grpc::kPrefix);
+              const uint32_t n = grpc::messageLength(got.data() + in);
+              CHECK(n <= settings.grpcMaxMessage && n <= got.size() - in - grpc::kPrefix);
+              in += grpc::kPrefix + n;
+            }
+            if (arg & 1) break;
+            w.s->sendMessage(*st, false, got.data(), got.size() % 4000);
+            w.s->sendHeaders(*st, head, true);
+            forget(st);
+            break;
+          }
           const std::string part(size_t{arg} * 300, 'r');
           const bool end = (arg & 3) == 0;
           if (((how >> 2) & 3) == 2) {
@@ -224,7 +257,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     w.read();
     for (Stream* st : std::vector<Stream*>(held)) {
       w.s->sendHeaders(*st, head, true);
-      if (((how >> 2) & 3) == 3) w.s->sendData(*st, nullptr, 0, true);
+      if (((how >> 2) & 3) == 3 && !st->streamed) w.s->sendData(*st, nullptr, 0, true);
     }
     held.clear();
     for (auto& [id, e] : w.ends) {

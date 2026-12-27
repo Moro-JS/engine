@@ -81,6 +81,16 @@ library [ngtcp2](https://github.com/ngtcp2/ngtcp2) as well;
 and what it takes in production:
 [docs/API.md](https://github.com/Moro-JS/engine/blob/main/docs/API.md#http3).
 
+## gRPC
+
+`serve({ http2: true, grpc: true })` takes gRPC calls on the same port as other
+requests, over HTTP/2 and HTTP/3 (from 1.4.2; off by default). The engine tells
+calls apart, puts their messages together, holds them to a length and sends the
+trailers; services and Protocol Buffers are for what is built on it. MoroJS has
+both: `app.grpcInit({ adapter: 'engine' })`.
+`engine.probe().capabilities.grpc` says whether it can be used:
+[docs/API.md](https://github.com/Moro-JS/engine/blob/main/docs/API.md#grpc).
+
 ## Compressed responses
 
 `respondCompressed()` and `respondPreparedCompressed()` send a body in gzip or

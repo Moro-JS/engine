@@ -2,7 +2,7 @@
 
 MoroJS's native HTTP engine: a Moro-authored C++ core with raw-V8 bindings,
 built for maximum throughput with an API shaped exactly for how MoroJS serves
-requests. It serves HTTP/1.1, HTTP/2, HTTP/3 and WebSocket (with
+requests. It serves HTTP/1.1, HTTP/2, HTTP/3, gRPC and WebSocket (with
 permessage-deflate) and terminates TLS in-process. MIT licensed.
 
 ## Why

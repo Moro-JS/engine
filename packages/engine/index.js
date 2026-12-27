@@ -511,7 +511,7 @@ function withNodeTlsPolicy(ssl) {
 
 // ---- dispatch trampolines ---------------------------------------------------
 //
-// onRequest, onRequestBatch, onAborted and onWritable reach the engine wrapped
+// onRequest, onRequestBatch, onAborted, onWritable and onReadable reach the engine wrapped
 // in one of the functions below. The engine enters them through
 // node::MakeCallback, which keeps Node's callback scope on the native stack
 // (a scope opened around a plain call is allocated per call), and for that
@@ -616,6 +616,7 @@ function readCallbacks(callbacks) {
     onRequestBatch: callbacks.onRequestBatch,
     onAborted: callbacks.onAborted,
     onWritable: callbacks.onWritable,
+    onReadable: callbacks.onReadable,
     onWsOpen: callbacks.onWsOpen,
     onWsMessage: callbacks.onWsMessage,
     onWsClose: callbacks.onWsClose,
@@ -629,6 +630,7 @@ function withTrampolines(binding, read) {
   if (typeof read.onRequestBatch === 'function') out.onRequestBatch = batchTrampoline(read.onRequestBatch, report, batchDone);
   if (typeof read.onAborted === 'function') out.onAborted = noticeTrampoline(read.onAborted, report);
   if (typeof read.onWritable === 'function') out.onWritable = noticeTrampoline(read.onWritable, report);
+  if (typeof read.onReadable === 'function') out.onReadable = noticeTrampoline(read.onReadable, report);
   if (typeof read.onWsMessage === 'function') Object.assign(out, messageTrampolines(read, report));
   return out;
 }
@@ -715,6 +717,15 @@ const NATIVE_API = new Set([
   'compress',
   'writeHeadPrepared',
   'endWith',
+  'endWithTrailers',
+  'resetRequest',
+  'getGrpcInbox',
+  'setGrpcStreaming',
+  'grpcOpen',
+  'grpcRead',
+  'grpcTake',
+  'grpcRespond',
+  'grpcWrite',
   'upgradeToWebSocket',
   'wsSend',
   'wsClose',

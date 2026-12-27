@@ -102,6 +102,7 @@ struct JsServer {
   int wsReadDepth = 0;
   Global<Function> onAborted;
   Global<Function> onWritable;
+  Global<Function> onReadable;
   Global<Function> onWsOpen;
   Global<Function> onWsMessage;
   // The loader's: takes the messages of one read in an array and calls
@@ -175,6 +176,25 @@ struct JsServer {
   uint32_t* ctl = nullptr;
   StringMap<uint32_t> pathIndex;
   static constexpr uint32_t kNoPathIdx = 0xFFFFFFFFu;
+
+  // gRPC: where what a call has sent is put for JS (getGrpcInbox). Most of it
+  // is short, and an ArrayBuffer for each message would cost more than all the
+  // rest of a call: they are written one behind the other into a chunk JS
+  // makes its views of, and a full chunk is replaced, never written again. A
+  // long message gets a buffer of its own (grpcTake).
+  struct Inbox {
+    static constexpr size_t kChunk = 32 * 1024;
+    static constexpr size_t kShort = kChunk / 8;
+    enum : size_t { kSize, kHead, kFlags, kTimeout, kEncoding, kAccepts, kTooLong, kFields };
+    enum : uint32_t { kEnded = 1, kHasTimeout = 2, kBadTimeout = 4, kTruncated = 8 };
+    std::shared_ptr<BackingStore> chunk;  // held here too: JS may let go of it, or give it away
+    size_t at = kChunk;
+    std::shared_ptr<BackingStore> info;
+    Global<ArrayBuffer> infoBuffer;
+    uint32_t* fields = nullptr;
+    std::string large;  // what grpcTake() is to hand over
+  };
+  std::unique_ptr<Inbox> inbox;
 };
 
 // thread_local, not process-global: worker_threads + reusePort (see
@@ -1049,6 +1069,10 @@ static void cbOnWritable(void* user, uint32_t reqId) {
   JsServer* js = static_cast<JsServer*>(user);
   invokeJs(js, js->onWritable, reqId, false, 0, std::string());
 }
+static void cbOnReadable(void* user, uint32_t reqId) {
+  JsServer* js = static_cast<JsServer*>(user);
+  invokeJs(js, js->onReadable, reqId, false, 0, std::string());
+}
 
 // Log (never rethrow) an exception left by a JS callback, so a throwing WS
 // handler is surfaced for diagnostics rather than silently swallowed.
@@ -1465,6 +1489,7 @@ static void Serve(const FunctionCallbackInfo<Value>& args) {
   grab("onRequestBatch", js->onRequestBatch);
   grab("onAborted", js->onAborted);
   grab("onWritable", js->onWritable);
+  grab("onReadable", js->onReadable);
   grab("onWsOpen", js->onWsOpen);
   grab("onWsMessage", js->onWsMessage);
   if (js->viaTrampoline) grab("_onWsMessages", js->onWsMessages);
@@ -1590,6 +1615,21 @@ static void Serve(const FunctionCallbackInfo<Value>& args) {
         getU32("maxFrameSize", limits.http2.maxFrameSize);
         getU32("maxHeaderListSize", limits.http2.maxHeaderListSize);
         getU32("headerTableSize", limits.http2.headerTableSize);
+        getU32("pingIntervalMs", limits.http2.pingIntervalMs);
+        getU32("pingTimeoutMs", limits.http2.pingTimeoutMs);
+        getU32("maxConnectionAgeMs", limits.http2.maxConnectionAgeMs);
+        getU32("maxConnectionAgeGraceMs", limits.http2.maxConnectionAgeGraceMs);
+      }
+    }
+    // options.grpc: true, or { maxMessageSize }.
+    Local<Value> grpcv;
+    if (opts->Get(ctx, str(iso, "grpc")).ToLocal(&grpcv) && (grpcv->IsTrue() || grpcv->IsObject())) {
+      limits.grpcMaxMessage = 4 * 1024 * 1024;
+      Local<Value> v;
+      if (grpcv->IsObject() && grpcv.As<Object>()->Get(ctx, str(iso, "maxMessageSize")).ToLocal(&v) && v->IsNumber()) {
+        const double d = v->NumberValue(ctx).FromMaybe(-1);
+        // (A length is 32 bits on the wire, and a message one ArrayBuffer.)
+        if (d >= 1) limits.grpcMaxMessage = static_cast<size_t>(std::min(d, 2147483647.0));
       }
     }
     // options.http3: true, or an object of HTTP/3 settings. Unknown keys are
@@ -1691,6 +1731,7 @@ static void Serve(const FunctionCallbackInfo<Value>& args) {
   if (g_batchEnabled && !js->onRequestBatch.IsEmpty()) scb.onRequestBatch = cbOnRequestBatch;
   scb.onAborted = cbOnAborted;
   scb.onWritable = cbOnWritable;
+  scb.onReadable = cbOnReadable;
 
   scb.onWsOpen = cbOnWsOpen;
   scb.onWsMessage = cbOnWsMessage;
@@ -1888,6 +1929,8 @@ static void GetMethod(const FunctionCallbackInfo<Value>& args) {
                                              "OPTIONS"};
   if (c->rq->method == Method::OTHER) {
     args.GetReturnValue().Set(str(args.GetIsolate(), c->rq->methodStr));
+  } else if (c->rq->method == Method::CALL) {
+    args.GetReturnValue().Set(str(args.GetIsolate(), "POST"));
   } else {
     args.GetReturnValue().Set(str(
         args.GetIsolate(), kMethodNames[static_cast<uint8_t>(c->rq->method)]));
@@ -2505,6 +2548,221 @@ static void EndWith(const FunctionCallbackInfo<Value>& args) {
   c->server->end(c, chunk.data(), chunk.size());
 }
 
+// endWithTrailers(reqId, headersFlat | tplId, chunk?) - end() with fields
+// behind the body (Server::endWithTrailers): given as they are for respond(),
+// or as the id of a template made of them.
+static void EndWithTrailers(const FunctionCallbackInfo<Value>& args) {
+  Isolate* iso = args.GetIsolate();
+  Local<Context> ctx = iso->GetCurrentContext();
+  if (args[1]->IsNumber()) {
+    const uint32_t id = args[1]->Uint32Value(ctx).FromMaybe(0);
+    Connection* c = connFrom(args);
+    if (!c) return;
+    const ResponseTemplate* tpl = c->server->templateFor(id);
+    if (tpl == nullptr) return c->server->respond(c, 500, std::string(), -1, nullptr, 0);
+    ByteSource chunk(iso, args[2]);
+    c->server->endWithTrailers(c, chunk.data(), chunk.size(), tpl->headers, tpl);
+    return;
+  }
+  HeaderBlockLease headersLease;
+  std::string& headers = headersLease.get();
+  long long customCL = -1;
+  buildHeaders(iso, ctx, args[1], headers, customCL);
+  Connection* c = connFrom(args);  // after what can run JS, see Respond
+  if (!c) return;
+  ByteSource chunk(iso, args[2]);
+  c->server->endWithTrailers(c, chunk.data(), chunk.size(), headers);
+}
+
+// resetRequest(reqId, code?) - no answer is coming, or no more of it.
+static void ResetRequest(const FunctionCallbackInfo<Value>& args) {
+  const uint32_t code = args[1]->IsNumber() ? args[1]->Uint32Value(args.GetIsolate()->GetCurrentContext()).FromMaybe(2) : 2;
+  Connection* c = connFrom(args);
+  if (c) c->server->resetRequest(c, code);
+}
+
+// ---- gRPC (grpc.h; Server, "gRPC") ----
+
+static JsServer::Inbox& inboxOf(JsServer* js) {
+  // (Again when JS has transferred the buffer of `info` away: V8 makes no view
+  // of a buffer that is detached.)
+  if (js->inbox == nullptr || js->inbox->infoBuffer.Get(js->isolate)->WasDetached()) {
+    if (js->inbox == nullptr) js->inbox = std::make_unique<JsServer::Inbox>();
+    JsServer::Inbox& in = *js->inbox;
+    Isolate* iso = js->isolate;
+    Local<ArrayBuffer> info = ArrayBuffer::New(iso, JsServer::Inbox::kFields * sizeof(uint32_t));
+    in.info = info->GetBackingStore();
+    in.infoBuffer.Reset(iso, info);
+    in.fields = static_cast<uint32_t*>(in.info->Data());
+    std::memset(in.fields, 0, JsServer::Inbox::kFields * sizeof(uint32_t));
+  }
+  return *js->inbox;
+}
+
+// getGrpcInbox(serverId) -> { info: Uint32Array, chunk: ArrayBuffer }: the
+// chunk a new one with every call, for when grpcOpen() says that there is no
+// room left in the one before.
+static void GetGrpcInbox(const FunctionCallbackInfo<Value>& args) {
+  Isolate* iso = args.GetIsolate();
+  Local<Context> ctx = iso->GetCurrentContext();
+  JsServer* js = serverFrom(args);
+  if (!js || !js->server) {
+    iso->ThrowException(v8::Exception::RangeError(str(iso, "getGrpcInbox: unknown serverId")));
+    return;
+  }
+  JsServer::Inbox& in = inboxOf(js);
+  Local<ArrayBuffer> chunk = ArrayBuffer::New(iso, JsServer::Inbox::kChunk);
+  in.chunk = chunk->GetBackingStore();
+  in.at = 0;
+  Local<Object> out = Object::New(iso);
+  (void)out->Set(ctx, str(iso, "info"), v8::Uint32Array::New(in.infoBuffer.Get(iso), 0, JsServer::Inbox::kFields)).FromMaybe(false);
+  (void)out->Set(ctx, str(iso, "chunk"), chunk).FromMaybe(false);
+  args.GetReturnValue().Set(out);
+}
+
+// setGrpcStreaming(serverId, path, streamed = true) - calls of this method are handed over with
+// their head, their messages as they come.
+static void SetGrpcStreaming(const FunctionCallbackInfo<Value>& args) {
+  Isolate* iso = args.GetIsolate();
+  JsServer* js = serverFrom(args);
+  if (!js || !js->server || !args[1]->IsString()) return;
+  String::Utf8Value path(iso, args[1]);
+  if (*path) js->server->setGrpcStreaming(std::string(*path, static_cast<size_t>(path.length())), args.Length() < 3 || !args[2]->IsFalse());
+}
+
+// The request's header fields as text, "name:value\n" for each, and in front of
+// them where it came from as a field ":peer".
+static size_t headTextSize(const std::string& peer, const HeaderList& headers) {
+  size_t n = 5 + peer.size() + 2;
+  for (const Header h : headers) n += h.name.size() + h.value.size() + 2;
+  return n;
+}
+static void putHeadText(char* w, const std::string& peer, const HeaderList& headers) {
+  const auto line = [&w](std::string_view name, std::string_view value) {
+    std::memcpy(w, name.data(), name.size());
+    w += name.size();
+    *w++ = ':';
+    if (!value.empty()) std::memcpy(w, value.data(), value.size());
+    w += value.size();
+    *w++ = '\n';
+  };
+  line(":peer", peer);
+  for (const Header h : headers) line(h.name, h.value);
+}
+
+// What is in the fields of a call that the caller needs to know before it
+// looks at anything else.
+static void readCallHead(uint32_t* f, const HeaderList& headers) {
+  using In = JsServer::Inbox;
+  for (const Header h : headers) {
+    if (h.name.size() < 12 || h.name[0] != 'g') continue;
+    if (h.name == "grpc-timeout") {
+      f[In::kFlags] |= grpc::parseTimeout(h.value, f[In::kTimeout]) ? In::kHasTimeout : In::kBadTimeout;
+    } else if (h.name == "grpc-encoding") {
+      f[In::kEncoding] = grpc::encodingOf(h.value);
+    } else if (h.name == "grpc-accept-encoding") {
+      f[In::kAccepts] = grpc::acceptedEncodings(h.value);
+    }
+  }
+}
+
+// grpcOpen(reqId) and grpcRead(reqId) -> where in the chunk it is: what the call has sent and has not been
+// taken yet (whole messages, each with its prefix), and for grpcOpen its
+// header fields behind that. The sizes and the rest are in `info`. -1: it is
+// in no chunk, grpcTake() has it. -2: there is no such call (any more). -3: the
+// chunk is full: nothing has been taken, ask again with a new one.
+static int32_t takeCall(uint32_t reqId, bool open) {
+  using In = JsServer::Inbox;
+  Connection* c = Server::lookup(reqId);
+  if (!c || c->rq->method != Method::CALL) return -2;
+  JsServer* js = static_cast<JsServer*>(c->server->callbackUser());
+  if (js->inbox == nullptr) return -3;
+  In& in = *js->inbox;
+  if (in.at + In::kShort > In::kChunk) return -3;
+  const Server::CallInput got = open ? c->server->openCall(c) : c->server->readCall(c);
+  // (Taking it writes to the client, which can find that it is gone. With
+  // notifications in place, MORO_ENGINE_NOTIFY=sync, a handler has then been
+  // told, and may have opened calls of its own by now: this one is no more, and
+  // the room in the chunk is looked at again below.)
+  if (got.gone || Server::lookup(reqId) != c) return -2;
+  uint32_t* const f = in.fields;
+  f[In::kFlags] = (got.ended ? uint32_t{In::kEnded} : 0u) | (got.truncated ? uint32_t{In::kTruncated} : 0u);
+  f[In::kTooLong] = got.tooLong;
+  const size_t size = got.messages->size();
+  size_t head = 0;
+  const std::string* peer = nullptr;
+  f[In::kTimeout] = f[In::kEncoding] = f[In::kAccepts] = 0;
+  if (open) {
+    readCallHead(f, c->rq->headers);
+    f[In::kTimeout] -= std::min(f[In::kTimeout], got.age);
+    peer = &c->server->callPeer(c);
+    head = headTextSize(*peer, c->rq->headers);
+  }
+  f[In::kSize] = static_cast<uint32_t>(size);
+  f[In::kHead] = static_cast<uint32_t>(head);
+  if (size + head <= In::kShort && in.at + In::kShort <= In::kChunk) [[likely]] {
+    char* const w = static_cast<char*>(in.chunk->Data()) + in.at;
+    if (size != 0) std::memcpy(w, got.messages->data(), size);
+    if (open) putHeadText(w + size, *peer, c->rq->headers);
+    const size_t at = in.at;
+    in.at += (size + head + 7) & ~size_t{7};
+    return static_cast<int32_t>(at);
+  }
+  in.large.swap(*got.messages);
+  got.messages->clear();
+  if (open) {
+    in.large.resize(size + head);
+    putHeadText(in.large.data() + size, *peer, c->rq->headers);
+  }
+  return -1;
+}
+static void GrpcOpen(const FunctionCallbackInfo<Value>& args) {
+  args.GetReturnValue().Set(takeCall(args[0]->Uint32Value(args.GetIsolate()->GetCurrentContext()).FromMaybe(0), true));
+}
+static void GrpcRead(const FunctionCallbackInfo<Value>& args) {
+  args.GetReturnValue().Set(takeCall(args[0]->Uint32Value(args.GetIsolate()->GetCurrentContext()).FromMaybe(0), false));
+}
+
+// grpcTake(serverId) -> ArrayBuffer | null: what the grpcOpen() or grpcRead()
+// before it did not put in the chunk, in a buffer that is the caller's.
+static void GrpcTake(const FunctionCallbackInfo<Value>& args) {
+  Isolate* iso = args.GetIsolate();
+  JsServer* js = serverFrom(args);
+  if (!js || js->inbox == nullptr || js->inbox->large.empty()) {
+    args.GetReturnValue().SetNull();
+    return;
+  }
+  auto* holder = new std::string(std::move(js->inbox->large));
+  js->inbox->large.clear();
+  args.GetReturnValue().Set(
+      ArrayBuffer::New(iso, ArrayBuffer::NewBackingStore(holder->data(), holder->size(), FreeBodyHolder, holder)));
+}
+
+// grpcRespond(reqId, headId, message, trailersId, compressed?) - the whole
+// answer of a call that has one message, both ids from prepareResponse().
+static void GrpcRespond(const FunctionCallbackInfo<Value>& args) {
+  Isolate* iso = args.GetIsolate();
+  Local<Context> ctx = iso->GetCurrentContext();
+  const uint32_t headId = args[1]->Uint32Value(ctx).FromMaybe(0);
+  const uint32_t trailersId = args[3]->Uint32Value(ctx).FromMaybe(0);
+  Connection* c = connFrom(args);
+  if (!c) return;
+  ByteSource message(iso, args[2]);
+  c->server->respondMessage(c, headId, args[4]->IsTrue(), message.data(), message.size(), trailersId);
+}
+
+// grpcWrite(reqId, message, compressed?) -> boolean, as write().
+static void GrpcWrite(const FunctionCallbackInfo<Value>& args) {
+  Isolate* iso = args.GetIsolate();
+  Connection* c = connFrom(args);
+  if (!c) {
+    args.GetReturnValue().Set(false);
+    return;
+  }
+  ByteSource message(iso, args[1]);
+  args.GetReturnValue().Set(c->server->writeMessage(c, args[2]->IsTrue(), message.data(), message.size()));
+}
+
 // ---- WebSocket (RFC 6455) ----
 
 // upgradeToWebSocket(reqId) -> wsId | -1
@@ -2732,6 +2990,10 @@ static void Probe(const FunctionCallbackInfo<Value>& args) {
   // serve() option `http2`: HTTP/2 by ALPN on a TLS listener and by prior
   // knowledge on a cleartext one, HTTP/1.1 beside it on the same port.
   setCap("http2", true);
+  // endWithTrailers(); and the serve() option `grpc` with what goes with it,
+  // resetRequest() and the ping and age options of http2 among it.
+  setCap("trailers", true);
+  setCap("grpc", true);
   // serve() option `http3`: HTTP/3 beside the TLS listener, on the UDP port
   // of the same number. Only the binary that carries BoringSSL has it.
 #if defined(MORO_HTTP3)
@@ -3033,6 +3295,15 @@ static const ExportDef kExports[] = {
     {"compress", Compress, nullptr, nullptr},
     {"writeHeadPrepared", WriteHeadPrepared, MORO_FAST(WriteHeadPrepared)},
     {"endWith", EndWith, MORO_FAST(EndWith)},
+    {"endWithTrailers", EndWithTrailers, nullptr, nullptr},
+    {"resetRequest", ResetRequest, nullptr, nullptr},
+    {"getGrpcInbox", GetGrpcInbox, nullptr, nullptr},
+    {"setGrpcStreaming", SetGrpcStreaming, nullptr, nullptr},
+    {"grpcOpen", GrpcOpen, nullptr, nullptr},
+    {"grpcRead", GrpcRead, nullptr, nullptr},
+    {"grpcTake", GrpcTake, nullptr, nullptr},
+    {"grpcRespond", GrpcRespond, nullptr, nullptr},
+    {"grpcWrite", GrpcWrite, nullptr, nullptr},
     {"upgradeToWebSocket", UpgradeToWebSocket, nullptr, nullptr},
     {"wsSend", WsSend, MORO_FAST(WsSend)},
     {"wsClose", WsClose, nullptr, nullptr},

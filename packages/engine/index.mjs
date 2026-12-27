@@ -109,6 +109,15 @@ export let respondCompressed = (...a) => (respondCompressed = engine.respondComp
 export let compress = (...a) => (compress = engine.compress)(...a);
 export let writeHeadPrepared = (...a) => (writeHeadPrepared = engine.writeHeadPrepared)(...a);
 export let endWith = (...a) => (endWith = engine.endWith)(...a);
+export let endWithTrailers = (...a) => (endWithTrailers = engine.endWithTrailers)(...a);
+export let resetRequest = (...a) => (resetRequest = engine.resetRequest)(...a);
+export let getGrpcInbox = (...a) => (getGrpcInbox = engine.getGrpcInbox)(...a);
+export let setGrpcStreaming = (...a) => (setGrpcStreaming = engine.setGrpcStreaming)(...a);
+export let grpcOpen = (...a) => (grpcOpen = engine.grpcOpen)(...a);
+export let grpcRead = (...a) => (grpcRead = engine.grpcRead)(...a);
+export let grpcTake = (...a) => (grpcTake = engine.grpcTake)(...a);
+export let grpcRespond = (...a) => (grpcRespond = engine.grpcRespond)(...a);
+export let grpcWrite = (...a) => (grpcWrite = engine.grpcWrite)(...a);
 export let upgradeToWebSocket = (...a) => (upgradeToWebSocket = engine.upgradeToWebSocket)(...a);
 export let wsSend = (...a) => (wsSend = engine.wsSend)(...a);
 export let wsClose = (...a) => (wsClose = engine.wsClose)(...a);

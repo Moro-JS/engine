@@ -49,6 +49,9 @@
 //   http2          prior knowledge and over TLS: GET and POST, a response
 //                  larger than one frame, and node's own client for
 //                  Huffman-coded and dynamic-table header blocks
+//   grpc           calls over HTTP/2: one message each way, many at once and
+//                  one at a time, long messages, streams in both directions,
+//                  and node's own client with the fields a gRPC client sends
 //   http3          over QUIC, with the tests' own client (node has none): the
 //                  request shapes, many at once and one at a time, a
 //                  browser's fields as literals and from the dynamic table,
@@ -98,6 +101,7 @@ export const TRAINING_GROUPS = [
   { name: 'compress', share: 0.05, weight: 1 },
   { name: 'tls', share: 0.07, weight: 4 },
   { name: 'http2', share: 0.05, weight: 2 },
+  { name: 'grpc', share: 0.05, weight: 2 },
   { name: 'http3', share: 0.05, weight: 2 },
   { name: 'uring', share: 0.01, weight: 1, transport: 'uring', platform: 'linux' },
   { name: 'uv', share: 0.01, weight: 1, transport: 'uv', platform: 'linux' },
@@ -107,6 +111,7 @@ export const TRAINING_GROUPS = [
 const CRLF = '\r\n';
 const BODY = '{"hello":"world"}';
 const HEADERS = ['content-type', 'application/json'];
+const ANSWER = Buffer.from([0x08, 0x2a]); // a gRPC message of one field
 
 async function runGroup(group, scale) {
   const { default: engine } = await import(new URL('../packages/engine/index.mjs', import.meta.url));
@@ -125,8 +130,9 @@ async function runGroup(group, scale) {
   // and the descriptor loop as well as single dispatch (a request that stands
   // alone still arrives as a batch of one).
   function startServer(options) {
-    const server = { sid: 0, port: 0, tpl: 0 };
+    const server = { sid: 0, port: 0, tpl: 0, done: 0 };
     let batchBuffers = null;
+    let inbox = null;
     const subscribers = new Set();
     const publishers = new Set();
     function handle(reqId, methodIdx, path) {
@@ -168,6 +174,18 @@ async function runGroup(group, scale) {
           engine.respondPrepared(reqId, server.tpl, engine.getHeader(reqId, 'user-agent') ?? String(all.length));
           return;
         }
+        case '/t.T/One':
+        case '/t.T/Long': {
+          // A gRPC call: its message is read in the inbox, and answered with
+          // one message and the prepared status.
+          const message = callMessages(engine.grpcOpen, reqId);
+          if (message) engine.grpcRespond(reqId, server.tpl, path === '/t.T/Long' ? message.subarray(5) : ANSWER, server.done);
+          return;
+        }
+        case '/t.T/Each':
+          engine.writeHeadPrepared(reqId, server.tpl);
+          answerEach(engine.grpcOpen, reqId);
+          return;
         case '/ws':
         case '/sub':
         case '/pub':
@@ -177,10 +195,31 @@ async function runGroup(group, scale) {
           engine.respond(reqId, 404, ['content-type', 'text/plain'], 'not found');
       }
     }
+    // What a call sent since it was last asked, as a framework takes it: a view
+    // of the inbox's chunk, a new chunk when that is full, or a buffer of its own.
+    function callMessages(open, reqId) {
+      let at = open(reqId);
+      if (at === -3) {
+        const next = engine.getGrpcInbox(server.sid);
+        inbox = { info: next.info, bytes: Buffer.from(next.chunk) };
+        at = open(reqId);
+      }
+      if (at < -1) return null;
+      return at === -1 ? Buffer.from(engine.grpcTake(server.sid)) : inbox.bytes.subarray(at, at + inbox.info[0]);
+    }
+    // A streamed call: an answer for every message there is.
+    function answerEach(open, reqId) {
+      const bytes = callMessages(open, reqId);
+      if (!bytes) return;
+      const ended = inbox.info[2] & 1;
+      for (let at = 0; at < bytes.length; at += 5 + bytes.readUInt32BE(at + 1)) engine.grpcWrite(reqId, ANSWER);
+      if (ended) engine.endWithTrailers(reqId, server.done);
+    }
     const callbacks = {
       onRequest: handle,
       onAborted() {},
       onWritable() {},
+      onReadable: (reqId) => answerEach(engine.grpcRead, reqId),
       onWsOpen(wsId, path) {
         if (path === '/sub') subscribers.add(wsId);
         else if (path === '/pub') publishers.add(wsId);
@@ -214,7 +253,13 @@ async function runGroup(group, scale) {
     server.sid = engine.serve(callbacks, options);
     if (callbacks.onRequestBatch) batchBuffers = engine.getBatchBuffers(server.sid);
     server.port = engine.listen(server.sid, '127.0.0.1', 0);
-    server.tpl = engine.prepareResponse(server.sid, 200, HEADERS);
+    server.tpl = engine.prepareResponse(server.sid, 200, options.grpc ? ['content-type', 'application/grpc+proto'] : HEADERS);
+    if (options.grpc) {
+      server.done = engine.prepareResponse(server.sid, 200, ['grpc-status', '0']);
+      engine.setGrpcStreaming(server.sid, '/t.T/Each');
+      const { info, chunk } = engine.getGrpcInbox(server.sid);
+      inbox = { info, bytes: Buffer.from(chunk) };
+    }
     engine.setStaticRoute(server.sid, 0, '/static', 200, HEADERS, BODY);
     engine.setStaticRoute(server.sid, 5, '/static', 200, HEADERS, BODY);
     engine.setStaticRoute(server.sid, 0, '/plain', 200, null, '');
@@ -563,7 +608,8 @@ async function runGroup(group, scale) {
   // plain literals, so it runs at the server's speed; node's own client
   // (below) sends what real clients send, Huffman-coded strings and
   // dynamic-table entries, more slowly.
-  function h2Rounds(connect, rounds, { path = '/', body = null, streams = 32 } = {}) {
+  // `type` is the body's content type; a gRPC call is a POST like any other here.
+  function h2Rounds(connect, rounds, { path = '/', body = null, streams = 32, type = 'application/json' } = {}) {
     return new Promise((resolve, reject) => {
       const frame = (type, flags, id, payload) => {
         const f = Buffer.allocUnsafe(9 + payload.length);
@@ -580,7 +626,7 @@ async function runGroup(group, scale) {
         Buffer.from([body ? 0x83 : 0x82, 0x86]), // :method POST | GET, :scheme http
         path === '/' ? Buffer.from([0x84]) : lit(4, path), // :path
         lit(1, 'localhost'), // :authority
-        ...(body ? [lit(31, 'application/json'), lit(28, String(body.length))] : []), // content-type, content-length
+        ...(body ? [lit(31, type), ...(type === 'application/json' ? [lit(28, String(body.length))] : [])] : []), // content-type, content-length
       ]);
       const u32 = (v) => {
         const b = Buffer.alloc(4);
@@ -647,8 +693,9 @@ async function runGroup(group, scale) {
       sock.on('close', () => finish(new Error(`the server closed the HTTP/2 training connection on ${path}`)));
     });
   }
-  // `total` requests through node's client, 32 in flight.
-  function h2NodeClient(authority, options, total) {
+  // `total` requests through node's client, 32 in flight. `calls`: gRPC calls,
+  // every fourth of them a streamed one, with the fields a gRPC client sends.
+  function h2NodeClient(authority, options, total, calls = false) {
     return new Promise((resolve, reject) => {
       const session = http2.connect(authority, options);
       let started = 0;
@@ -670,6 +717,28 @@ async function runGroup(group, scale) {
         const i = started++;
         open++;
         const posting = i % 4 === 3;
+        if (calls) {
+          const stream = session.request({
+            ':method': 'POST',
+            ':path': posting ? '/t.T/Each' : '/t.T/One',
+            'user-agent': 'grpc-node-js/1.14.0',
+            'content-type': 'application/grpc',
+            te: 'trailers',
+            'grpc-accept-encoding': 'identity,deflate,gzip',
+            authorization: 'Bearer 0123456789abcdef0123456789abcdef',
+            'x-request-id': `training-${i}`,
+            ...(i % 2 ? { 'grpc-timeout': `${1000 + (i % 500)}m` } : {}),
+          });
+          stream.resume();
+          stream.on('error', () => {});
+          stream.on('close', () => {
+            open--;
+            one();
+          });
+          if (posting) stream.write(callOf(60));
+          stream.end(callOf(12));
+          return;
+        }
         const stream = session.request({
           ':method': posting ? 'POST' : 'GET',
           ':path': posting ? '/echo' : i % 4 === 1 ? '/hdr?page=2' : '/',
@@ -716,6 +785,35 @@ async function runGroup(group, scale) {
       await h2Rounds(tconnect, n(300), { path: '/echo', body });
       await h2Rounds(tconnect, n(150), { path: '/big', streams: 4 });
       await h2NodeClient(`https://127.0.0.1:${h2s.port}`, { rejectUnauthorized: false }, n(4000));
+      engine.close(h2s.sid);
+    }
+  }
+
+  // ---- gRPC ----
+  // A message of `length` bytes behind its prefix.
+  function callOf(length) {
+    const message = Buffer.alloc(5 + length, 1);
+    message.writeUIntBE(length, 0, 5);
+    return message;
+  }
+  async function trainGrpc() {
+    if (!caps.grpc) return skipped('this binary has no gRPC');
+    const type = 'application/grpc';
+    const one = { path: '/t.T/One', type, body: callOf(4) };
+    phase('prior knowledge');
+    const h2c = startServer({ http2: true, grpc: true });
+    const connect = plainConnect(h2c.port);
+    await h2Rounds(connect, n(800), one);
+    await h2Rounds(connect, n(4000), { ...one, streams: 1 });
+    await h2Rounds(connect, n(200), { ...one, path: '/t.T/Each', body: Buffer.concat(Array(8).fill(callOf(20))) });
+    await h2Rounds(connect, n(100), { ...one, path: '/t.T/Long', body: callOf(9000), streams: 8 });
+    await h2NodeClient(`http://127.0.0.1:${h2c.port}`, {}, n(4000), true);
+    engine.close(h2c.sid);
+    if (caps.tls) {
+      phase('over TLS');
+      const h2s = startServer({ ssl, http2: true, grpc: true });
+      await h2Rounds(tlsConnect(h2s.port, ['h2']), n(400), one);
+      await h2NodeClient(`https://127.0.0.1:${h2s.port}`, { rejectUnauthorized: false }, n(1000), true);
       engine.close(h2s.sid);
     }
   }
@@ -894,6 +992,11 @@ async function runGroup(group, scale) {
       await h2Rounds(plainConnect(h2c.port), n(300), {});
       await h2Rounds(plainConnect(h2c.port), n(100), { path: '/big', streams: 4 });
       engine.close(h2c.sid);
+      if (caps.grpc) {
+        const calls = startServer({ http2: true, grpc: true });
+        await h2Rounds(plainConnect(calls.port), n(300), { path: '/t.T/One', type: 'application/grpc', body: callOf(4) });
+        engine.close(calls.sid);
+      }
     }
   }
 
@@ -911,6 +1014,7 @@ async function runGroup(group, scale) {
     compress: trainCompress,
     tls: trainTls,
     http2: trainHttp2,
+    grpc: trainGrpc,
     http3: trainHttp3,
     uring: trainTransportMix,
     uv: trainTransportMix,

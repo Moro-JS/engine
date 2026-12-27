@@ -23,6 +23,14 @@ export interface EngineCapabilities {
    *  for the one that uses the running node's OpenSSL, which has no interface
    *  for QUIC (probe().tls says which it is, and why). */
   http3: boolean;
+  /** endWithTrailers() is available (engine >= 1.4.2): a response can end in
+   *  trailer fields. */
+  trailers: boolean;
+  /** gRPC via ServeOptions.grpc (engine >= 1.4.2), with everything that goes
+   *  with it: getGrpcInbox() / grpcOpen() / grpcRead() / grpcTake(),
+   *  grpcRespond() / grpcWrite(), setGrpcStreaming() and onReadable,
+   *  resetRequest(), and the ping and age settings of ServeOptions.http2. */
+  grpc: boolean;
   /** WebSocket permessage-deflate (RFC 7692) via ServeOptions.wsDeflate. */
   wsDeflate: boolean;
   /** The response-side / target-size hardening options are parsed:
@@ -304,6 +312,13 @@ export interface ServeCallbacks {
   /** A backpressured write() drained; safe to write more. Delivered on a
    *  later loop turn (never from inside the write() that reported false). */
   onWritable(reqId: number): void;
+  /** A gRPC call whose messages are taken as they come (setGrpcStreaming())
+   *  has sent more of them, or will send no more: grpcRead(reqId) says which.
+   *  Said once, and again only after grpcRead() has taken what there was; a
+   *  handler that is not ready for more leaves it, and the client is stopped
+   *  by flow control once its window is full. Not said before the call has
+   *  been looked at with grpcOpen(). */
+  onReadable?(reqId: number): void;
   /** WebSocket opened after a successful Upgrade.
    *  DELIVERY GUARANTEE: onWsOpen is invoked SYNCHRONOUSLY, re-entrantly, during
    *  the upgradeToWebSocket() call that returns the wsId — it has already fired
@@ -554,6 +569,35 @@ export interface ServeOptions {
         maxHeaderListSize?: number;
         /** HPACK dynamic table size offered to the client. Default 4,096. */
         headerTableSize?: number;
+        /** Ask a client that has sent nothing for this long for a sign of life
+         *  (PING). Off by default. A client that is gone without a word holds
+         *  the calls and downloads it has open until something finds out; TCP
+         *  does not while there is nothing to send. */
+        pingIntervalMs?: number;
+        /** How long it has to answer before the connection is closed. Default 20,000. */
+        pingTimeoutMs?: number;
+        /** The age at which a connection is told to open no more requests
+         *  (GOAWAY); it is closed once those it has are done, and the client
+         *  opens another, which a load balancer can send elsewhere. Off by
+         *  default. */
+        maxConnectionAgeMs?: number;
+        /** How long those requests may take before it is closed over them. 0,
+         *  the default: as long as they need. */
+        maxConnectionAgeGraceMs?: number;
+      };
+  /** gRPC over HTTP/2 and HTTP/3. Off by default. With it a POST whose content
+   *  type is `application/grpc` is a call, which onRequest / onRequestBatch
+   *  are given with 8 for a method index: it is read with grpcOpen() and
+   *  answered with grpcRespond(), or with writeHead(), grpcWrite() and
+   *  endWithTrailers(). A server that does not set it is given such a request
+   *  as any other. See docs/API.md, "gRPC". */
+  grpc?:
+    | boolean
+    | {
+        /** The longest message taken from a client, in bytes: a longer one is
+         *  answered with RESOURCE_EXHAUSTED. Takes the place of maxBodySize
+         *  for calls. Default 4 MiB, gRPC's own. */
+        maxMessageSize?: number;
       };
   /** HTTP/3 (RFC 9114) over QUIC. Off by default. `true`, or an object of
    *  settings. Served beside HTTP/1.1 and HTTP/2 at the same address: they on
@@ -825,6 +869,80 @@ export function writeHeadPrepared(reqId: number, tplId: number): void;
 /** Exactly end(reqId, chunk): a fixed-arity twin for call sites that always
  *  pass a chunk. */
 export function endWith(reqId: number, chunk: BodyInit): void;
+/** end() with trailer fields behind the body (RFC 9110 6.5), after `chunk` when
+ *  one is given. `trailers` is a flat list as for respond(), or the id of a
+ *  template made of one (its status is not used). When nothing of the response
+ *  has been sent, and no chunk is given, the fields are its head and its end
+ *  at once: a 200 without a body, which is how a gRPC call that failed is
+ *  answered. HTTP/1.1 has room for trailers behind a chunked body only: a
+ *  response with a Content-Length goes without them. Feature-detect via
+ *  probe().capabilities.trailers. */
+export function endWithTrailers(reqId: number, trailers: string[] | number, chunk?: BodyInit): void;
+/** Give a request up: its client is told that no response is coming, or no
+ *  more of one. `code` is an HTTP/2 error code (RFC 9113 7; default 2,
+ *  INTERNAL_ERROR; 8 is CANCEL). On HTTP/1.1 the connection ends where the
+ *  response is. The request is over: onAborted is not called for it. Nothing
+ *  happens to a response that is complete. */
+export function resetRequest(reqId: number, code?: number): void;
+
+// ---- gRPC (ServeOptions.grpc) ----
+/** Where grpcOpen() and grpcRead() put what a call has sent. */
+export interface GrpcInbox {
+  /** Of the last grpcOpen() or grpcRead() of this server:
+   *  [0] bytes of messages, whole ones, each behind its prefix of five bytes
+   *      (compressed or not, and the length). 0: there is none, and what is
+   *      at the offset is something else;
+   *  [1] bytes of header text behind them, grpcOpen() only: a line
+   *      `name:value\n` for each field of the request, and before those one
+   *      named `:peer` with the client's address and port;
+   *  [2] flags: 1 there will be no more messages, 2 the client gave a
+   *      `grpc-timeout`, 4 it gave one that is not valid, 8 its last message
+   *      stopped half-way;
+   *  [3] what is left of the timeout, in milliseconds, since the head of the
+   *      call came ([3] to [5] only by grpcOpen());
+   *  [4] the compression of its messages (`grpc-encoding`): 0 none, 1 gzip,
+   *      2 deflate, 3 something else;
+   *  [5] those it takes (`grpc-accept-encoding`): 1 gzip, 2 deflate, added up;
+   *  [6] the length of a message that was longer than maxMessageSize and was
+   *      not taken, else 0: none after it is, either. */
+  info: Uint32Array;
+  /** The bytes, at the offset the two return. Written once and never again,
+   *  so a view of it can be kept. */
+  chunk: ArrayBuffer;
+}
+/** The inbox of a server, with a new chunk: before its first call, and
+ *  whenever grpcOpen() or grpcRead() return -3. `info` is always the same. */
+export function getGrpcInbox(serverId: number): GrpcInbox;
+/** Calls of the method at `path` are handed over when their head has arrived,
+ *  and their messages as they come (onReadable), for as long as the call
+ *  lasts. Every other call is handed over with its one message. With
+ *  `streamed` false the method is one of those again, and the path '*' stands
+ *  for every method that is not named: a client that calls a method there is
+ *  not may wait for the answer before it ends its side. */
+export function setGrpcStreaming(serverId: number, path: string, streamed?: boolean): void;
+/** Take what a call has sent, and its header fields. Returns the offset in the
+ *  inbox's chunk; -1 when it is too long for one, grpcTake() then has it; -2
+ *  when there is no such call (any more); -3 when the chunk is full, in which
+ *  case nothing was taken: get a new one and ask again. */
+export function grpcOpen(reqId: number): number;
+/** Take what a call has sent since. As grpcOpen(), without the header fields. */
+export function grpcRead(reqId: number): number;
+/** What the grpcOpen() or grpcRead() before it returned -1 for: the messages
+ *  and the header text, in a buffer of their own. */
+export function grpcTake(serverId: number): ArrayBuffer | null;
+/** The whole answer of a call that has one message: the head (a template from
+ *  prepareResponse(); left out when writeHead() has sent one), the message
+ *  behind its prefix, and the trailers (a template as well). */
+export function grpcRespond(
+  reqId: number,
+  headId: number,
+  message: BodyInit | null,
+  trailersId: number,
+  compressed?: boolean
+): void;
+/** One message of a call, behind its prefix. Returns false on backpressure, as
+ *  write() does. */
+export function grpcWrite(reqId: number, message: BodyInit | null, compressed?: boolean): boolean;
 
 // ---- WebSocket (RFC 6455) ----
 /** Upgrade the request's connection; returns wsId, or -1 if not a valid upgrade.
@@ -954,6 +1072,15 @@ declare const engine: {
   compress: typeof compress;
   writeHeadPrepared: typeof writeHeadPrepared;
   endWith: typeof endWith;
+  endWithTrailers: typeof endWithTrailers;
+  resetRequest: typeof resetRequest;
+  getGrpcInbox: typeof getGrpcInbox;
+  setGrpcStreaming: typeof setGrpcStreaming;
+  grpcOpen: typeof grpcOpen;
+  grpcRead: typeof grpcRead;
+  grpcTake: typeof grpcTake;
+  grpcRespond: typeof grpcRespond;
+  grpcWrite: typeof grpcWrite;
   upgradeToWebSocket: typeof upgradeToWebSocket;
   wsSend: typeof wsSend;
   wsClose: typeof wsClose;

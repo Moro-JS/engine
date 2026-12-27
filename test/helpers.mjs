@@ -447,11 +447,11 @@ export const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 export async function waitFor(predicate, { timeout = 2000, interval = 10, message = 'condition not met in time' } = {}) {
   const deadline = Date.now() + timeout;
   for (;;) {
-    if (predicate()) return;
+    if (await predicate()) return;
     if (Date.now() >= deadline) break;
     await delay(interval);
   }
-  if (predicate()) return;
+  if (await predicate()) return;
   throw new Error(message);
 }
 

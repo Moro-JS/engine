@@ -453,6 +453,7 @@ struct Connection {
   bool closing = false;
   bool wantDrain = false;
   bool abortNotified = false;  // onAborted delivered for the active request
+  bool ageOver = false;        // (HTTP/2) has lived its time, and nothing on it is unfinished (h2Tend)
   bool finSent = false;        // our FIN already went with the last response bytes (tTryWriteLast)
   int pendingWrites = 0;       // outstanding uv_write_t
   bool closeAfterFlush = false;
@@ -540,6 +541,13 @@ struct Connection {
   // for a QUIC connection has no socket and is not in Server::conns_.
   void* h3 = nullptr;
   uint32_t h2Gen = 0;                // (a request) the batch call it was delivered in
+  // (a request) A gRPC call; one whose messages the application takes as they
+  // come; that it has begun to (Server::openCall), and that it is about to be
+  // told of more.
+  bool call = false;
+  bool streamed = false;
+  bool opened = false;
+  bool readableDue = false;
   bool h2Bye = false;                // (the connection) the closing frames were sent, or are pointless
   // (the connection) The slow-read defense for response bytes the session
   // holds for want of flow-control window: sweeps in a row in which they did
@@ -598,6 +606,10 @@ struct ServerCallbacks {
   // inside a binding call (respond/writeHead/write/end).
   void (*onAborted)(void* user, uint32_t reqId) = nullptr;
   void (*onWritable)(void* user, uint32_t reqId) = nullptr;
+  // A gRPC call whose messages are taken as they come has more of them, or
+  // will have no more (Server, "gRPC"). From inside a read, never from inside
+  // a binding call.
+  void (*onReadable)(void* user, uint32_t reqId) = nullptr;
   // WebSocket lifecycle (RFC 6455). data lives only for the call.
   void (*onWsOpen)(void* user, Connection* c, const std::string& path) = nullptr;
   // `keep`: take the message, and hand it over with those that follow it when
@@ -995,6 +1007,11 @@ class Server {
         shortest = limits_.requestTimeoutMs;
       if (limits_.responseTimeoutMs > 0 && limits_.responseTimeoutMs < shortest)
         shortest = limits_.responseTimeoutMs;
+      if (limits_.http2.enabled) {
+        const Http2Options& o = limits_.http2;
+        if (o.pingIntervalMs != 0) shortest = std::min<uint64_t>(shortest, std::min(o.pingIntervalMs, std::max(o.pingTimeoutMs, 1u)));
+        if (o.maxConnectionAgeMs != 0) shortest = std::min<uint64_t>(shortest, o.maxConnectionAgeMs);
+      }
       uint64_t half = shortest / 2;
       sweepMs_ = half < 250 ? 250 : (half > 4000 ? 4000 : half);
       sweepTimer_.data = this;
@@ -1128,7 +1145,17 @@ class Server {
     return globalRequests().find(reqId);
   }
 
-  std::string remoteAddress(Connection* c) {
+  std::string remoteAddress(Connection* c) { return peerAddress(c, /*withPort=*/false); }
+  // The client of a call, address and port. Every call is given it, so a
+  // connection over TCP asks the kernel once. (One over QUIC can move, and is
+  // not asked about in the kernel.)
+  const std::string& callPeer(Connection* sc) {
+    Connection* p = sc->h2Parent;
+    std::string& text = p != nullptr && p->h2 != nullptr ? p->h2->peer : peerText_;
+    if (text.empty() || &text == &peerText_) text = peerAddress(sc, /*withPort=*/true);
+    return text;
+  }
+  std::string peerAddress(Connection* c, bool withPort) {
     if (c->h2Parent) c = c->h2Parent;  // an HTTP/2 or HTTP/3 request: its connection's peer
     struct sockaddr_storage addr;
     int len = sizeof(addr);
@@ -1140,11 +1167,19 @@ class Server {
 #endif
     if (!tPeerName(c, &addr, &len)) return "";
     char ip[INET6_ADDRSTRLEN] = {0};
-    if (addr.ss_family == AF_INET)
+    uint16_t port = 0;
+    if (addr.ss_family == AF_INET) {
       uv_ip4_name(reinterpret_cast<sockaddr_in*>(&addr), ip, sizeof(ip));
-    else if (addr.ss_family == AF_INET6)
+      port = reinterpret_cast<sockaddr_in*>(&addr)->sin_port;
+    } else if (addr.ss_family == AF_INET6) {
       uv_ip6_name(reinterpret_cast<sockaddr_in6*>(&addr), ip, sizeof(ip));
-    return ip;
+      port = reinterpret_cast<sockaddr_in6*>(&addr)->sin6_port;
+    }
+    // (In network order. Not ntohs(): as in listen().)
+    unsigned char b[2];
+    memcpy(b, &port, 2);
+    port = static_cast<uint16_t>(b[0] << 8 | b[1]);
+    return withPort ? std::string(ip) + ":" + std::to_string(port) : std::string(ip);
   }
 
   // ---- prepared response templates (capabilities.responseTemplates) ----
@@ -1168,6 +1203,8 @@ class Server {
     }
     respond(c, t->status, t->headers, t->customCL, body, bodyLen, t);
   }
+  const ResponseTemplate* templateFor(uint32_t tplId) const { return templates_.get(tplId); }
+  void* callbackUser() const { return cb_.user; }
   void writeHeadTemplate(Connection* c, uint32_t tplId) {
     const ResponseTemplate* t = templates_.get(tplId);
     if (!t) {
@@ -3429,9 +3466,18 @@ class Server {
       Connection* conn = static_cast<Connection*>(user);
       conn->server->h2OnWritable(static_cast<Connection*>(held));
     };
+    if (limits_.grpcMaxMessage != 0) {
+      s.grpcMaxMessage = limits_.grpcMaxMessage;
+      host.streams = [](void* user, const h2::Stream& st) {
+        return static_cast<Connection*>(user)->server->takesStream(st.path);
+      };
+      host.readable = [](void* user, void* held) {
+        static_cast<Connection*>(user)->server->callReadable(static_cast<Connection*>(held));
+      };
+    }
     c->proto = 2;
     c->h2 = new h2::Session(s, host);
-    c->h2->start();
+    c->h2->start(uv_now(loop_));
   }
 
   // Bytes for an HTTP/2 connection. Requests completed by them are handed to
@@ -3470,6 +3516,7 @@ class Server {
       c->h2Feeding = true;
       c->h2->feed(data, len, uv_now(loop_));
       h2DispatchBatch(c);
+      if (!readable_.empty()) [[unlikely]] tellReadable();
       c->h2Feeding = false;
       if (c->closing) return;
       h2Flush(c);
@@ -3512,6 +3559,66 @@ class Server {
         tPendingBytes(c) > limits_.responseBackpressureLimit) {
       doClose(c);
     }
+  }
+
+  // What a sweep has to do for an HTTP/2 connection: ask its client for a sign
+  // of life, or tell it to go (Http2Options), or let the next of its requests
+  // go on (Turns), or give up a call that does not (expire). (A client can be gone without a word - a phone out of
+  // reach, a laptop shut - and TCP tells a server that is waiting for it
+  // nothing: the calls such a client holds open would be held for good. One
+  // that holds none is not asked, where the idle timeout ends the connection:
+  // its answer would keep it.) What there is to do is done behind the pass
+  // over the connections (h2Attend): a write that fails closes the connection,
+  // and a request that is given up is somebody's.
+  enum class Tend : uint8_t { No, Attend, Close };
+  Tend h2Tend(Connection* c) {
+    const Http2Options& o = limits_.http2;
+    h2::Session& session = *c->h2;
+    // (`unfinished` of a call that is held: a message that began, and may not
+    // go on beginning for ever.)
+    Tend what = session.waitsForTurn() || (limits_.requestTimeoutMs != 0 && session.held() != 0 && session.unfinished() != 0)
+                    ? Tend::Attend
+                    : Tend::No;
+    if ((o.pingIntervalMs | o.maxConnectionAgeMs) == 0) return what;
+    const uint64_t now = uv_now(loop_);
+    if (o.pingIntervalMs != 0) {
+      if (session.pinged() != 0 && session.heardAt() < session.pinged()) {
+        if (now - session.pinged() >= o.pingTimeoutMs) return Tend::Close;
+      } else if (now - session.heardAt() >= o.pingIntervalMs && c->pendingWrites == 0 &&
+                 (session.streamCount() != 0 || limits_.idleTimeoutMs == 0)) {
+        // (Behind bytes it has not taken, a client that is slow to take them
+        // would not get to the question: they have a deadline of their own.)
+        session.ping(now);
+        what = Tend::Attend;
+      }
+    }
+    if (o.maxConnectionAgeMs != 0) {
+      const uint64_t age = now - session.begunAt();
+      if (age < o.maxConnectionAgeMs) return what;
+      if (!session.goawaySent()) {
+        session.goaway();
+        return Tend::Attend;  // (what it was sent is to reach it: the next sweep closes it)
+      }
+      if (session.streamCount() == 0 && c->pendingWrites == 0) {
+        c->ageOver = true;
+        return Tend::Attend;
+      }
+      if (o.maxConnectionAgeGraceMs != 0 && age - o.maxConnectionAgeMs >= o.maxConnectionAgeGraceMs) return Tend::Close;
+    }
+    return what;
+  }
+  void h2Attend(Connection* c) {
+    if (conns_.find(c) == conns_.end() || c->closing) return;  // (closed by what one before it brought about)
+    c->h2->turn(uv_now(loop_));
+    if (!c->closing && limits_.requestTimeoutMs != 0) c->h2->expire(uv_now(loop_), limits_.requestTimeoutMs);
+    if (c->closing) return;
+    h2Flush(c);
+    if (c->closing) return;
+    // Over, and with nothing left to finish: the way a connection ends whose
+    // last response has been given. The client may be sending still, if only a
+    // window update for that response, and closed outright would lose what it
+    // has not read of it.
+    if (c->ageOver && c->pendingWrites == 0) closeAfterResponse(c);
   }
 
   // After a response call made outside a read (a handler answering later).
@@ -3567,6 +3674,7 @@ class Server {
     Connection* sc = streamRequest(c, st);
     sc->h2s = &st;
     c->h2->hold(st, sc);
+    if (st.call) [[unlikely]] isCall(sc, st);
 
     if (hasEngineRoutes() && tryStaticRoute(sc)) {
       h2Throttle(c);
@@ -3663,6 +3771,7 @@ class Server {
     sc->bodyBytesSent = 0;
     sc->wantDrain = false;
     sc->abortNotified = false;
+    sc->call = sc->streamed = sc->opened = sc->readableDue = false;
     sc->rq->methodStr.clear();
     sc->rq->path.clear();
     sc->rq->query.clear();
@@ -3713,14 +3822,20 @@ class Server {
   // The connection's socket drained: every request on it that was told to
   // wait may write again.
   void h2Drained(Connection* p) {
+    // Taken off the list before the first is told: told in place
+    // (MORO_ENGINE_NOTIFY=sync), one that writes and has to wait again is a
+    // new entry, for the next time.
+    std::vector<uint32_t> waited;
     for (size_t i = 0; i < h2Waiters_.size();) {
       if (h2Waiters_[i].second != p) {
         i++;
         continue;
       }
-      const uint32_t reqId = h2Waiters_[i].first;
+      waited.push_back(h2Waiters_[i].first);
       h2Waiters_[i] = h2Waiters_.back();
       h2Waiters_.pop_back();
+    }
+    for (const uint32_t reqId : waited) {
       Connection* sc = lookup(reqId);
       if (sc != nullptr && sc->h2Parent == p && sc->wantDrain) {
         sc->wantDrain = false;
@@ -3799,47 +3914,98 @@ class Server {
   // `headersBlock` is the HTTP/1 form the binding builds - "Name: value\r\n"
   // lines - so one representation serves both protocols; names are lowercased
   // here, and the headers that describe an HTTP/1 connection are dropped.
+  // What the client has been told before goes as its place in the client's
+  // table (hpack_encoder.h).
+  // `bare`: the answer of a gRPC call, which has the fields it is given and no
+  // others. A client hands all of them to its application as metadata, and
+  // gRPC's own servers send neither a Date nor anything else of their own.
   void h2Head(h2::Session& session, std::string& out, int status, const std::string& headersBlock,
-              const ResponseTemplate* tpl) {
-    if (tpl != nullptr) {
-      if (tpl->h2Block.empty()) h2EncodeHead(tpl->h2Block, status, headersBlock);
-      out.append(tpl->h2Block);
-    } else {
-      h2EncodeHead(out, status, headersBlock);
+              const ResponseTemplate* tpl, bool bare) {
+    h2::Encoder& enc = session.encoder();
+    enc.begin(out);
+    if (bare) [[unlikely]] {
+      if (enc.on()) {
+        enc.status(out, status);
+        h2PutFields(enc, out, headersBlock, tpl);
+      } else {
+        h2::encodeStatus(out, status);
+        h2FieldsSpelledOut(out, headersBlock);
+      }
+      return;
     }
     const std::string& line = dateLine();  // "Date: <29 bytes>\r\n", and Alt-Svc behind it
-    if (h2DateAt_ != dateCachedAt_ || h2Date_.empty()) {
-      h2Date_.clear();
-      h2::encodeField(h2Date_, "date", std::string_view(line).substr(6, 29));
+    // That there is HTTP/3, with the connection's first responses: a client
+    // remembers it for as long as it says (RFC 7838 3.1), and one field more
+    // to go through in each of the thousands that may follow tells it nothing.
+    // The first few and not the first alone, because it is remembered for the
+    // origin of the request, and one connection can carry requests for several.
+    const bool advertise = h2AltSvc_.id != 0 && session.advertised < kAltSvcResponses;
+    if (advertise) session.advertised++;
+    if (!enc.on()) [[unlikely]] return h2HeadSpelledOut(out, status, headersBlock, line, advertise);
+    enc.status(out, status);
+    h2PutFields(enc, out, headersBlock, tpl);
+    if (h2DateAt_ != dateCachedAt_ || h2Date_.id == 0) {
+      h2Date_ = h2Book_.passing("date", std::string_view(line).substr(6, 29));
       h2DateAt_ = dateCachedAt_;
     }
-    out.append(h2Date_);
-    // That there is HTTP/3, with the connection's first responses: a client
-    // remembers it for as long as it says (RFC 7838 3.1), and thirty bytes
-    // more in each of the thousands that may follow tell it nothing. The first
-    // few and not the first alone, because it is remembered for the origin of
-    // the request, and one connection can carry requests for several.
-    if (!h2AltSvc_.empty() && session.advertised < kAltSvcResponses) {
-      session.advertised++;
-      out.append(h2AltSvc_);
-    }
+    enc.putPassing(out, h2Date_, "date", std::string_view(line).substr(6, 29));
+    if (advertise) enc.put(out, h2AltSvc_);
   }
 
-  static void h2EncodeHead(std::string& out, int status, const std::string& headersBlock) {
-    h2::encodeStatus(out, status);
-    encodeHeaderLines<H2Field>(out, headersBlock);
+  // The fields of a header block, or those of the template it came from.
+  MORO_ALWAYS_INLINE void h2PutFields(h2::Encoder& enc, std::string& out, const std::string& headersBlock,
+                                      const ResponseTemplate* tpl) {
+    if (tpl != nullptr) {
+      if (!tpl->h2Made) h2MakeFields(*tpl, headersBlock);
+      for (const h2::Field& f : tpl->h2Fields) enc.put(out, f);
+      return;
+    }
+    eachHeaderLine(headersBlock, [&](std::string_view name, std::string_view value) {
+      if (name == "set-cookie") h2::encodeField(out, name, value, /*sensitive=*/true);
+      else enc.putSeen(out, h2Book_, name, value);
+    });
   }
-  struct H2Field {
-    static MORO_ALWAYS_INLINE void put(std::string& out, std::string_view name, std::string_view value) {
+
+  // The header block that ends a response (RFC 9113 8.1). Where some of the
+  // body is still waiting on the client it has to wait too, and other blocks
+  // go out before it: it is then made of fields spelled out, which mean the
+  // same whenever they are read.
+  void h2Trailers(h2::Session& session, const h2::Stream& st, std::string& out, const std::string& headersBlock,
+                  const ResponseTemplate* tpl) {
+    h2::Encoder& enc = session.encoder();
+    const bool waits = h2::Session::waits(st);
+    if (!waits) enc.begin(out);
+    if (!waits && enc.on()) [[likely]] return h2PutFields(enc, out, headersBlock, tpl);
+    h2FieldsSpelledOut(out, headersBlock);
+  }
+  static void h2FieldsSpelledOut(std::string& out, const std::string& headersBlock) {
+    eachHeaderLine(headersBlock, [&](std::string_view name, std::string_view value) {
       h2::encodeField(out, name, value, /*sensitive=*/name == "set-cookie");
-    }
-  };
+    });
+  }
 
-  // The lines of a header block as fields of HTTP/2 or HTTP/3: Field::put()
-  // for each, the name lowercased, without the ones that describe an HTTP/1
-  // connection and without Content-Length (which the engine adds).
-  template <typename Field>
-  static MORO_ALWAYS_INLINE void encodeHeaderLines(std::string& out, const std::string& headersBlock) {
+  MORO_NOINLINE void h2MakeFields(const ResponseTemplate& tpl, const std::string& headersBlock) {
+    tpl.h2Made = true;
+    eachHeaderLine(headersBlock, [&](std::string_view name, std::string_view value) {
+      tpl.h2Fields.push_back(h2Book_.lasting(name, value));
+    });
+  }
+
+  // The same for a client that keeps no table, or a smaller one than is worth
+  // using.
+  MORO_NOINLINE void h2HeadSpelledOut(std::string& out, int status, const std::string& headersBlock,
+                                      const std::string& line, bool advertise) {
+    h2::encodeStatus(out, status);
+    h2FieldsSpelledOut(out, headersBlock);
+    h2::encodeField(out, "date", std::string_view(line).substr(6, 29));
+    if (advertise) h2::encodeField(out, "alt-svc", std::string_view(altSvcLine_).substr(9, altSvcLine_.size() - 11));
+  }
+
+  // The lines of a header block as fields of HTTP/2 or HTTP/3: put(name,
+  // value) for each, the name lowercased, without the ones that describe an
+  // HTTP/1 connection and without Content-Length (which the engine adds).
+  template <typename Put>
+  static MORO_ALWAYS_INLINE void eachHeaderLine(const std::string& headersBlock, Put&& put) {
     char lower[128];
     size_t pos = 0;
     const size_t n = headersBlock.size();
@@ -3861,7 +4027,7 @@ class Server {
           name[i] = (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + 32) : ch;
         }
         const std::string_view lname(name, nameLen);
-        if (!isConnectionSpecific(lname) && lname != "content-length") Field::put(out, lname, value);
+        if (!isConnectionSpecific(lname) && lname != "content-length") put(lname, value);
       }
       pos = eol + 2;
     }
@@ -3878,11 +4044,13 @@ class Server {
     using Stream = h2::Stream;
     static MORO_ALWAYS_INLINE Stream* stream(const Connection* sc) { return sc->h2s; }
     static MORO_ALWAYS_INLINE void head(Server* s, Connection* p, std::string& block, int status,
-                                        const std::string& headersBlock, const ResponseTemplate* tpl) {
-      s->h2Head(*p->h2, block, status, headersBlock, tpl);
+                                        const std::string& headersBlock, const ResponseTemplate* tpl, bool bare) {
+      s->h2Head(*p->h2, block, status, headersBlock, tpl, bare);
     }
-    static MORO_ALWAYS_INLINE void length(std::string& block, std::string_view digits) {
-      h2::encodeField(block, "content-length", digits);
+    static MORO_ALWAYS_INLINE void length(Connection* p, std::string& block, uint64_t n, std::string_view digits) {
+      h2::Encoder& enc = p->h2->encoder();
+      if (enc.on()) [[likely]] enc.length(block, n, digits);
+      else h2::encodeField(block, "content-length", digits);
     }
     // A whole response: HEADERS, then the body as DATA.
     static MORO_ALWAYS_INLINE void whole(Connection* p, Stream& st, const std::string& block, const char* body, size_t len) {
@@ -3901,12 +4069,32 @@ class Server {
       if (len) p->h2->sendData(st, data, len, /*endStream=*/false);
       p->h2->reset(st, h2::kInternalError);
     }
+    // The header block that ends it, and the end.
+    static MORO_ALWAYS_INLINE void trailers(Server* s, Connection* p, Stream& st, std::string& block,
+                                            const std::string& headersBlock, const ResponseTemplate* tpl) {
+      s->h2Trailers(*p->h2, st, block, headersBlock, tpl);
+    }
+    static MORO_ALWAYS_INLINE void ended(Connection* p, Stream& st, const std::string& block) {
+      p->h2->sendTrailers(st, block);
+    }
+    // The end, and that this is all there will be of it.
+    static void reset(Connection* p, Stream& st, uint32_t code) { p->h2->reset(st, code); }
     static MORO_ALWAYS_INLINE void written(Server* s, Connection* p) { s->h2Written(p); }
     // A piece of body. False: the handler is to wait for onWritable. Two
     // things can be full: the stream's flow-control window (the session tells
     // us when it opens) and the socket (completeWrite does).
     static MORO_ALWAYS_INLINE bool piece(Server* s, Connection* p, Connection* sc, Stream& st, const char* data, size_t len) {
-      const size_t heldBack = p->h2->sendData(st, data, len, /*endStream=*/false);
+      return settled(s, p, sc, st, p->h2->sendData(st, data, len, /*endStream=*/false));
+    }
+    // The same for a message of a call.
+    static MORO_ALWAYS_INLINE size_t message(Connection* p, Stream& st, bool compressed, const char* data, size_t len) {
+      return p->h2->sendMessage(st, compressed, data, len);
+    }
+    static MORO_ALWAYS_INLINE bool settled(Server* s, Connection* p, Connection* sc, Stream& st, size_t heldBack) {
+      // (Inside a read everything goes out behind it, in one piece. A handler
+      // that has more to write than a socket may have waiting would never hear
+      // of that.)
+      if (p->h2Feeding && p->h2->out().size() >= s->limits_.writeHighWaterMark) [[unlikely]] s->h2Flush(p);
       s->h2Written(p);
       if (p->closing) return false;
       if (heldBack >= s->limits_.writeHighWaterMark) {
@@ -3929,10 +4117,10 @@ class Server {
     using Stream = h3::Stream;
     static MORO_ALWAYS_INLINE Stream* stream(const Connection* sc) { return static_cast<h3::Stream*>(sc->h3); }
     static MORO_ALWAYS_INLINE void head(Server* s, Connection*, std::string& block, int status,
-                                        const std::string& headersBlock, const ResponseTemplate* tpl) {
-      s->h3Head(block, status, headersBlock, tpl);
+                                        const std::string& headersBlock, const ResponseTemplate* tpl, bool bare) {
+      s->h3Head(block, status, headersBlock, tpl, bare);
     }
-    static MORO_ALWAYS_INLINE void length(std::string& block, std::string_view digits) {
+    static MORO_ALWAYS_INLINE void length(Connection*, std::string& block, uint64_t, std::string_view digits) {
       qpack::encodeField(block, "content-length", digits);
     }
     static MORO_ALWAYS_INLINE void whole(Connection* p, Stream& st, const std::string& block, const char* body, size_t len) {
@@ -3949,11 +4137,31 @@ class Server {
       // reset stream gives up what has not been acknowledged.)
       h3Session(p)->reset(st, h3::kInternalError);
     }
+    static MORO_ALWAYS_INLINE void trailers(Server* s, Connection*, Stream&, std::string& block,
+                                            const std::string& headersBlock, const ResponseTemplate* tpl) {
+      s->h3Trailers(block, headersBlock, tpl);
+    }
+    static MORO_ALWAYS_INLINE void ended(Connection* p, Stream& st, const std::string& block) {
+      h3Session(p)->sendHeaders(st, block, /*end=*/true);
+    }
+    // (The codes are HTTP/2's, RFC 9113 7: these three are the ones with a
+    // name of their own in RFC 9114 8.1.)
+    static void reset(Connection* p, Stream& st, uint32_t code) {
+      h3Session(p)->reset(st, code == h2::kCancel          ? h3::kRequestCancelled
+                              : code == h2::kNoError       ? h3::kNoError
+                              : code == h2::kRefusedStream ? h3::kRequestRejected
+                                                           : h3::kInternalError);
+    }
     static MORO_ALWAYS_INLINE void written(Server* s, Connection* p) { s->h3Written(p); }
     // The one thing that can be full is what QUIC has not been able to send:
     // the stream's and the connection's windows, and congestion control.
     static MORO_ALWAYS_INLINE bool piece(Server* s, Connection* p, Connection* sc, Stream& st, const char* data, size_t len) {
-      const uint64_t waiting = h3Session(p)->sendData(st, data, len, /*end=*/false);
+      return settled(s, p, sc, st, h3Session(p)->sendData(st, data, len, /*end=*/false));
+    }
+    static MORO_ALWAYS_INLINE uint64_t message(Connection* p, Stream& st, bool compressed, const char* data, size_t len) {
+      return h3Session(p)->sendMessage(st, compressed, data, len);
+    }
+    static MORO_ALWAYS_INLINE bool settled(Server* s, Connection* p, Connection* sc, Stream& st, uint64_t waiting) {
       s->h3Written(p);
       if (p->closing) return false;
       if (waiting < s->limits_.writeHighWaterMark) return true;
@@ -3969,14 +4177,15 @@ class Server {
 #endif
 
   template <typename Wire>
-  static MORO_ALWAYS_INLINE void streamLength(std::string& block, unsigned long long v) {
+  static MORO_ALWAYS_INLINE void streamLength(Connection* p, std::string& block, unsigned long long v) {
     char buf[20];
-    char* p = buf + sizeof(buf);
+    char* w = buf + sizeof(buf);
+    const unsigned long long n = v;
     do {
-      *--p = static_cast<char>('0' + (v % 10));
+      *--w = static_cast<char>('0' + (v % 10));
       v /= 10;
     } while (v != 0);
-    Wire::length(block, std::string_view(p, static_cast<size_t>(buf + sizeof(buf) - p)));
+    Wire::length(p, block, n, std::string_view(w, static_cast<size_t>(buf + sizeof(buf) - w)));
   }
 
   // respond() on a stream.
@@ -3999,14 +4208,14 @@ class Server {
     if (bodyless || status == 205) bodyLen = 0;
     std::string& block = h2Block_;
     block.clear();
-    Wire::head(this, p, block, status, headersBlock, tpl);
+    Wire::head(this, p, block, status, headersBlock, tpl, sc->call);
     // Content-Length exactly as the HTTP/1 path declares it (appendResponseHead).
     if (!bodyless) {
-      streamLength<Wire>(block, (sc->isHead && customCL >= 0 && status != 205)
+      streamLength<Wire>(p, block, (sc->isHead && customCL >= 0 && status != 205)
                                     ? static_cast<unsigned long long>(customCL)
                                     : static_cast<unsigned long long>(bodyLen));
     } else if (customCL >= 0 && status == 304) {
-      streamLength<Wire>(block, static_cast<unsigned long long>(customCL));
+      streamLength<Wire>(p, block, static_cast<unsigned long long>(customCL));
     }
     if (sc->isHead) bodyLen = 0;
     // The stream is let go of first - once its last byte is out it no longer
@@ -4031,10 +4240,10 @@ class Server {
     if (st == nullptr || p->closing) return;
     std::string& block = h2Block_;
     block.clear();
-    Wire::head(this, p, block, status, headersBlock, tpl);
+    Wire::head(this, p, block, status, headersBlock, tpl, sc->call);
     // A length on a 304 only, among the statuses without a body (see writeHead).
     if (customCL >= 0 && (!sc->bodylessStatus || status == 304)) {
-      streamLength<Wire>(block, static_cast<unsigned long long>(customCL));
+      streamLength<Wire>(p, block, static_cast<unsigned long long>(customCL));
     }
     Wire::headOnly(p, *st, block);
     Wire::written(this, p);
@@ -4067,9 +4276,9 @@ class Server {
     if (!sc->responseStarted) {  // end() without writeHead(): a 200 with this as the whole body
       std::string& block = h2Block_;
       block.clear();
-      Wire::head(this, p, block, 200, std::string(), nullptr);
+      Wire::head(this, p, block, 200, std::string(), nullptr, sc->call);
       if (sc->isHead) len = 0;
-      streamLength<Wire>(block, len);
+      streamLength<Wire>(p, block, len);
       h2Detach(sc);
       Wire::whole(p, *st, block, data, len);
       h2Done(sc);
@@ -4094,6 +4303,311 @@ class Server {
     h2Done(sc);
     Wire::written(this, p);
   }
+
+  // ---- gRPC (grpc.h) ----
+  //
+  // A call is a request on a stream like any other, and is answered by the
+  // same calls. What is particular to it: its limit is on a message, not on a
+  // body; a method whose messages the application wants as they come is
+  // handed over with its head (setGrpcStreaming), and the client is given its
+  // window back as the application takes them; and what is sent has the five
+  // bytes in front of each message, and ends in trailers.
+
+ public:
+  // Whether calls of the method at `path` are handed over when their head is
+  // in; "*" for those of every method that is not named. (Of a method nobody
+  // has, a client can be waiting for the answer before it ends its side.)
+  void setGrpcStreaming(const std::string& path, bool streamed) {
+    lastCall_.clear();
+    if (path == "*") {
+      streamsUnnamed_ = streamed;
+      return;
+    }
+    if (bool* known = streamedCalls_.find(path)) *known = streamed;
+    else streamedCalls_.insert(path, streamed);
+  }
+
+  // What a call has sent that the application has not had: complete messages,
+  // each with its prefix. `ended`: there will be no more. `tooLong`: the next
+  // one is of that length, which is more than is taken, and there will be no
+  // more either. `truncated`: it ended in the middle of one. `gone`: the client
+  // has given the call up, and the application is about to be told.
+  struct CallInput {
+    std::string* messages;  // to be emptied by the caller
+    bool ended;
+    uint32_t tooLong = 0;
+    bool truncated = false;
+    bool gone = false;
+    uint32_t age = 0;       // (openCall) how long ago its head came, in milliseconds
+  };
+  // The first look at it, and every one after that.
+  CallInput openCall(Connection* sc) {
+    if (sc->streamed || sc->opened) {
+      sc->opened = true;
+      const uint32_t age = callAge(sc);
+      CallInput in = readCall(sc);
+      in.age = age;
+      return in;
+    }
+    // One that was handed over when all of it was there: its body is the
+    // message, unless the client ended in the middle of it, or sent more.
+    sc->opened = true;
+    std::string& body = sc->rq->body;
+    CallInput in{&body, true};
+    in.age = callAge(sc);
+    size_t whole = 0;
+    grpc::advance(body, whole, limits_.grpcMaxMessage, in.tooLong);
+    in.truncated = in.tooLong == 0 && whole != body.size();
+    body.resize(whole);
+    return in;
+  }
+  // (The deadline a client gives is counted from there, and a message can take
+  // a while behind it.)
+  uint32_t callAge(Connection* sc) {
+    uint64_t now = uv_now(loop_), since = now;
+#if defined(MORO_HTTP3)
+    if (isHttp3(sc)) {
+      now = since = quic::clockNs() / 1000000;
+      if (const h3::Stream* st = Http3Wire::stream(sc); st != nullptr) since = st->since;
+    } else
+#endif
+    if (const h2::Stream* st = Http2Wire::stream(sc); st != nullptr) since = st->since;
+    return now > since ? static_cast<uint32_t>(std::min<uint64_t>(now - since, UINT32_MAX)) : 0;
+  }
+  CallInput readCall(Connection* sc) {
+    std::string& got = sc->rq->body;
+    CallInput in{&got, true};
+    if (!sc->streamed && !sc->opened) return openCall(sc);
+    got.clear();
+    if (!sc->streamed) return in;  // (it has had it)
+#if defined(MORO_HTTP3)
+    if (isHttp3(sc)) {
+      h3::Stream* st = Http3Wire::stream(sc);
+      if (st == nullptr || st->abortDue) {
+        in.gone = true;
+        return in;
+      }
+      h3Session(sc->h2Parent)->take(*st, got);
+      in.ended = h3::Session::drained(*st);
+      in.tooLong = st->tooLong;
+      in.truncated = h3::Session::truncated(*st);
+      Http3Wire::written(this, sc->h2Parent);
+      return in;
+    }
+#endif
+    h2::Stream* st = Http2Wire::stream(sc);
+    if (st == nullptr) {
+      in.gone = true;
+      return in;
+    }
+    Connection* p = sc->h2Parent;
+    p->h2->take(*st, got);
+    in.ended = h2::Session::drained(*st);
+    in.tooLong = st->tooLong;
+    in.truncated = h2::Session::truncated(*st);
+    Http2Wire::written(this, p);
+    return in;
+  }
+
+  // The whole answer of a call that has one message: the head of template
+  // `headId` unless it has been sent, the message, and the fields of template
+  // `trailersId`.
+  void respondMessage(Connection* c, uint32_t headId, bool compressed, const char* data, size_t len, uint32_t trailersId) {
+    if (!c || c->closing || c->responseEnded) return;
+    const ResponseTemplate* head = templates_.get(headId);
+    const ResponseTemplate* trailers = templates_.get(trailersId);
+    if ((head == nullptr && !c->responseStarted) || trailers == nullptr) return respond(c, 500, emptyHeaders(), -1, nullptr, 0);
+    if (!c->call) {  // (no call, and over HTTP/1.1 there is none: the same bytes, by the rules of any response)
+      const uint32_t id = c->reqId;
+      if (!c->responseStarted) writeHead(c, head->status, head->headers, -1, head);
+      if (lookup(id) == c && !c->closing) writeMessage(c, compressed, data, len);
+      if (lookup(id) == c && !c->closing) endWithTrailers(c, nullptr, 0, trailers->headers, trailers);
+      return;
+    }
+    if (isHttp3(c)) streamRespondMessage<Http3Wire>(c, head, compressed, data, len, trailers);
+    else streamRespondMessage<Http2Wire>(c, head, compressed, data, len, trailers);
+  }
+
+  // One message of a call. As write().
+  bool writeMessage(Connection* c, bool compressed, const char* data, size_t len) {
+    if (!c || c->responseEnded || c->closing) return false;
+    if (!c->call) {
+      // Both of them, whether or not there is room for more behind the first.
+      char prefix[grpc::kPrefix];
+      grpc::putPrefix(prefix, compressed, static_cast<uint32_t>(len));
+      const uint32_t id = c->reqId;
+      const bool room = write(c, prefix, sizeof(prefix));
+      if (len == 0) return room;
+      return lookup(id) == c && !c->closing && write(c, data, len);
+    }
+    return isHttp3(c) ? streamWriteMessage<Http3Wire>(c, compressed, data, len)
+                      : streamWriteMessage<Http2Wire>(c, compressed, data, len);
+  }
+
+  // The end of a response, with fields behind its body (RFC 9110 6.5), after
+  // `len` more bytes of that. Where nothing of the response has been sent, and
+  // nothing is given here, the fields are its head and its end at once: a 200
+  // that has no body, which is how a call that failed is answered
+  // (Trailers-Only). HTTP/1.1 has a place for them behind a chunked body only;
+  // behind any other they are left out.
+  void endWithTrailers(Connection* c, const char* data, size_t len, const std::string& headersBlock,
+                       const ResponseTemplate* tpl = nullptr) {
+    if (!c || c->responseEnded || c->closing) return;
+    if (c->h2Parent) {
+      if (isHttp3(c)) streamEndWithTrailers<Http3Wire>(c, data, len, headersBlock, tpl);
+      else streamEndWithTrailers<Http2Wire>(c, data, len, headersBlock, tpl);
+      return;
+    }
+    if (!c->responseStarted && len == 0) return respond(c, tpl != nullptr ? tpl->status : 200, headersBlock, -1, nullptr, 0);
+    if (len != 0) {
+      write(c, data, len);
+      if (c->closing) return;
+    }
+    if (!c->chunkedResponse || c->isHead || c->bodylessStatus) return end(c, nullptr, 0);
+    std::string& out = c->rq->scratch;
+    out.assign("0\r\n");
+    out += headersBlock;
+    out += "\r\n";
+    c->responseEnded = true;
+    writeOutView(c, out, /*terminal=*/true);
+    releaseScratch(c);
+  }
+
+  // Gives a request up: the client is told that no answer is coming, or no
+  // more of the one it has begun to get. `code` is one of HTTP/2's (RFC 9113
+  // 7). The application hears nothing more of it.
+  void resetRequest(Connection* c, uint32_t code) {
+    if (!c || c->closing || c->responseEnded) return;  // (complete: it is on its way)
+    if (c->h2Parent == nullptr) {
+      // HTTP/1.1 has no word for it: the connection ends where the response
+      // is, behind what was answered before it. (As it does behind a response
+      // that is shorter than it said, end().)
+      c->reqKeepAlive = false;
+      c->responseStarted = c->responseEnded = true;
+      writeOutView(c, std::string_view(), /*terminal=*/true);
+      return;
+    }
+    if (isHttp3(c)) streamReset<Http3Wire>(c, code);
+    else streamReset<Http2Wire>(c, code);
+  }
+
+ private:
+  // (Calls of one method come in runs: the last one's answer is kept.)
+  bool takesStream(const std::string& path) {
+    if (path == lastCall_ && !path.empty()) return lastStreamed_;
+    const bool* known = streamedCalls_.find(path);
+    lastStreamed_ = known != nullptr ? *known : streamsUnnamed_;
+    if (path.size() <= 256) lastCall_ = path;
+    return lastStreamed_;
+  }
+
+  // `sc` is a call that has just been given its request.
+  template <typename Stream>
+  void isCall(Connection* sc, Stream& st) {
+    sc->rq->method = Method::CALL;
+    sc->call = true;
+    if (!st.streamed) return;
+    sc->streamed = true;
+    sc->rq->body.swap(st.body);  // what comes of it is taken from the stream (readCall)
+    sc->rq->body.clear();        // (and this is another request's)
+  }
+
+  // From the session, inside a read: told when the read has been gone through,
+  // once, and not at all while the application has yet to look at the call.
+  void callReadable(Connection* sc) {
+    if (!sc->active || !sc->opened || sc->readableDue) return;
+    sc->readableDue = true;
+    readable_.push_back(sc->reqId);
+  }
+  MORO_NOINLINE void tellReadable() {
+    // (A handler can bring about another read, whose calls are then told from
+    // there; and it can end any of these.)
+    for (size_t i = 0; i < readable_.size(); i++) {
+      Connection* sc = lookup(readable_[i]);
+      if (sc == nullptr || !sc->readableDue) continue;
+      sc->readableDue = false;
+      if (cb_.onReadable) cb_.onReadable(cb_.user, sc->reqId);
+    }
+    readable_.clear();
+  }
+
+  template <typename Wire>
+  void streamRespondMessage(Connection* sc, const ResponseTemplate* head, bool compressed, const char* data, size_t len,
+                            const ResponseTemplate* trailers) {
+    Connection* p = sc->h2Parent;
+    auto* st = Wire::stream(sc);
+    if (st == nullptr || p->closing) {
+      h2Done(sc);
+      return;
+    }
+    std::string& block = h2Block_;
+    if (!sc->responseStarted) {
+      block.clear();
+      Wire::head(this, p, block, head->status, head->headers, head, sc->call);
+      Wire::headOnly(p, *st, block);
+    }
+    Wire::message(p, *st, compressed, data, len);
+    block.clear();
+    Wire::trailers(this, p, *st, block, trailers->headers, trailers);
+    h2Detach(sc);
+    Wire::ended(p, *st, block);
+    h2Done(sc);
+    Wire::written(this, p);
+  }
+
+  template <typename Wire>
+  bool streamWriteMessage(Connection* sc, bool compressed, const char* data, size_t len) {
+    if (!sc->responseStarted) streamWriteHead<Wire>(sc, 200, std::string(), -1, nullptr);
+    Connection* p = sc->h2Parent;
+    auto* st = Wire::stream(sc);
+    if (st == nullptr || p->closing) return false;
+    sc->bodyBytesSent += grpc::kPrefix + len;  // (should its head have declared a length)
+    return Wire::settled(this, p, sc, *st, Wire::message(p, *st, compressed, data, len));
+  }
+
+  template <typename Wire>
+  void streamEndWithTrailers(Connection* sc, const char* data, size_t len, const std::string& headersBlock,
+                             const ResponseTemplate* tpl) {
+    Connection* p = sc->h2Parent;
+    auto* st = Wire::stream(sc);
+    if (st == nullptr || p->closing) {
+      h2Done(sc);
+      return;
+    }
+    if (len != 0) {
+      streamWrite<Wire>(sc, data, len);
+      if (p->closing || !sc->active) return;  // (the client is gone, and the request with it)
+    }
+    // A response that has no body has no trailers, and one that is short of the
+    // length it declared is cut off: end() knows both.
+    const bool shortOfDeclared = sc->declaredLen >= 0 && sc->bodyBytesSent < static_cast<unsigned long long>(sc->declaredLen);
+    if (sc->responseStarted && (sc->isHead || sc->bodylessStatus || shortOfDeclared)) return streamEnd<Wire>(sc, nullptr, 0);
+    std::string& block = h2Block_;
+    block.clear();
+    if (!sc->responseStarted) Wire::head(this, p, block, tpl != nullptr ? tpl->status : 200, headersBlock, tpl, sc->call);
+    else Wire::trailers(this, p, *st, block, headersBlock, tpl);
+    h2Detach(sc);
+    Wire::ended(p, *st, block);
+    h2Done(sc);
+    Wire::written(this, p);
+  }
+
+  template <typename Wire>
+  void streamReset(Connection* sc, uint32_t code) {
+    Connection* p = sc->h2Parent;
+    auto* st = Wire::stream(sc);
+    h2Detach(sc);
+    if (st != nullptr && !p->closing) Wire::reset(p, *st, code);
+    h2Done(sc);
+    if (st != nullptr && !p->closing) Wire::written(this, p);
+  }
+
+  std::string peerText_;             // callPeer's, for a connection that does not keep it
+  StringMap<bool> streamedCalls_;    // the methods that were named: whether their calls are handed over with their head
+  bool streamsUnnamed_ = false;      // ...and those of the others
+  std::string lastCall_;             // takesStream's
+  bool lastStreamed_ = false;
+  std::vector<uint32_t> readable_;   // calls to be told of what a read has brought (tellReadable)
 
   // Connections of clients that speak HTTP/3.
   size_t quicConnections() const {
@@ -4135,6 +4649,7 @@ class Server {
     s.maxHeaders = limits_.maxHeaders;
     s.maxUriSize = limits_.maxUriSize;
     s.allowNonAsciiTarget = limits_.allowNonAsciiTarget;
+    s.grpcMaxMessage = limits_.grpcMaxMessage;
     if (o.qpackMaxTableCapacity >= 0) s.qpackMaxTableCapacity = static_cast<uint32_t>(o.qpackMaxTableCapacity);
     if (o.connectionWindowSize) s.connectionWindow = o.connectionWindowSize;
     if (o.initialWindowSize) s.streamWindow = o.initialWindowSize;
@@ -4196,8 +4711,7 @@ class Server {
       altSvcLine_ = "Alt-Svc: ";
       if (o.altSvcValue.empty()) altSvcLine_ += "h3=\":" + std::to_string(port) + "\"; ma=86400";
       else altSvcLine_ += o.altSvcValue;
-      h2AltSvc_.clear();
-      h2::encodeField(h2AltSvc_, "alt-svc", std::string_view(altSvcLine_).substr(9));
+      h2AltSvc_ = h2Book_.lasting("alt-svc", std::string_view(altSvcLine_).substr(9));
       altSvcLine_ += "\r\n";
       dateCache_.clear();  // made anew, with the line behind it
     }
@@ -4238,6 +4752,14 @@ class Server {
       if (s->mem_->held > s->mem_->limit && session.owed() > s->heldFree()) return h3::Hold::All;
       return session.sendable() >= s->h3Mark_ ? h3::Hold::Behind : h3::Hold::No;
     };
+    if (limits_.grpcMaxMessage != 0) {
+      host.streams = [](void* user, const h3::Stream& st) {
+        return static_cast<Connection*>(user)->server->takesStream(st.path);
+      };
+      host.readable = [](void* user, void* held) {
+        static_cast<Connection*>(user)->server->callReadable(static_cast<Connection*>(held));
+      };
+    }
     return host;
   }
 
@@ -4246,6 +4768,7 @@ class Server {
     Connection* sc = streamRequest(front, st);
     sc->h3 = &st;
     h3Session(front)->hold(st, sc);
+    if (st.call) [[unlikely]] isCall(sc, st);
     if (hasEngineRoutes() && tryStaticRoute(sc)) return;
     if (!batchOn_) {
       if (cb_.onRequest) cb_.onRequest(cb_.user, sc);
@@ -4258,6 +4781,7 @@ class Server {
   // The session has handed over everything a read brought.
   void h3Delivered(Connection* front) {
     if (!h2Batch_.empty()) h2DispatchBatch(front);
+    if (!readable_.empty()) [[unlikely]] tellReadable();
   }
   // The connection has sent what it could.
   void h3Settled(Connection* front) {
@@ -4314,7 +4838,7 @@ class Server {
   // The header section of a response, as h2Head makes the header block of an
   // HTTP/2 one. What is used again - a template's section, the Date of the
   // second - is Huffman-coded, which is paid for once; the rest is not.
-  void h3Head(std::string& out, int status, const std::string& headersBlock, const ResponseTemplate* tpl) {
+  void h3Head(std::string& out, int status, const std::string& headersBlock, const ResponseTemplate* tpl, bool bare) {
     qpack::encodePrefix(out);
     if (tpl != nullptr) {
       if (tpl->h3Block.empty()) h3EncodeHead</*Huffman=*/true>(tpl->h3Block, status, headersBlock);
@@ -4322,6 +4846,7 @@ class Server {
     } else {
       h3EncodeHead</*Huffman=*/false>(out, status, headersBlock);
     }
+    if (bare) return;  // (h2Head)
     const std::string& line = dateLine();
     if (h3DateAt_ != dateCachedAt_ || h3Date_.empty()) {
       h3Date_.clear();
@@ -4330,17 +4855,25 @@ class Server {
     }
     out.append(h3Date_);
   }
+  // The field section that ends one (as h2Trailers; nothing overtakes anything
+  // on a stream of its own, so there is only one way to make it).
+  void h3Trailers(std::string& out, const std::string& headersBlock, const ResponseTemplate* tpl) {
+    qpack::encodePrefix(out);
+    if (tpl == nullptr) return h3EncodeFields</*Huffman=*/false>(out, headersBlock);
+    if (tpl->h3Fields.empty()) h3EncodeFields</*Huffman=*/true>(tpl->h3Fields, headersBlock);
+    out.append(tpl->h3Fields);
+  }
   template <bool Huffman>
   static void h3EncodeHead(std::string& out, int status, const std::string& headersBlock) {
     qpack::encodeStatus(out, status);
-    encodeHeaderLines<H3Field<Huffman>>(out, headersBlock);
+    h3EncodeFields<Huffman>(out, headersBlock);
   }
   template <bool Huffman>
-  struct H3Field {
-    static MORO_ALWAYS_INLINE void put(std::string& out, std::string_view name, std::string_view value) {
+  static void h3EncodeFields(std::string& out, const std::string& headersBlock) {
+    eachHeaderLine(headersBlock, [&out](std::string_view name, std::string_view value) {
       qpack::encodeField(out, name, value, /*sensitive=*/name == "set-cookie", Huffman);
-    }
-  };
+    });
+  }
 
   // The sweep's look at the QUIC connections: what each of them holds, for
   // the buffer budget, and whether its client still takes what it asked for.
@@ -4366,6 +4899,10 @@ class Server {
         h3Gone_.push_back({c, session.error()});
         continue;
       }
+      if (session.waitsForTurn()) {
+        session.turn(now);
+        h3_->wrote(q);
+      }
       // Requests kept back because the thread was short of memory: what ended
       // that may have been another connection, and nothing of this one's.
       if (session.mayGoOn()) h3_->wrote(q);
@@ -4390,7 +4927,8 @@ class Server {
       if (moved || session.received() != q->seenReceived) q->stallTicks = 0;
       else if (q->stallTicks != 255) q->stallTicks++;
       q->seenReceived = session.received();
-      if (pressed && q->stallTicks >= 2 && arriving(c) + session.owed() > kHeldStale && (owes || session.held() == 0)) {
+      if (pressed && q->stallTicks >= 2 && arriving(c) + session.owed() > kHeldStale &&
+          (owes || session.held() == 0 || session.unfinished() > kHeldStale)) {
         mem_->evicted++;
         h3Gone_.push_back({c, h3::kExcessiveLoad});
       }
@@ -4898,8 +5436,9 @@ class Server {
     BufferBudget& m = *mem_;
     if (m.servers++ == 0) budgetThreads().fetch_add(1, std::memory_order_relaxed);
     if (limits_.memoryBudget > m.asked) m.asked = limits_.memoryBudget;
-    size_t one = limits_.maxHeadSize + limits_.maxBodySize;
-    if (one < limits_.maxBodySize) one = SIZE_MAX;
+    const size_t body = std::max(limits_.maxBodySize, limits_.grpcMaxMessage);
+    size_t one = limits_.maxHeadSize + body;
+    if (one < body) one = SIZE_MAX;
     if (limits_.wsMaxMessageSize > one) one = limits_.wsMaxMessageSize;
     if (one > m.floor) m.floor = one;
     rebudget();
@@ -6124,7 +6663,8 @@ class Server {
     if (it != staticRoutes_.end()) {
       for (const StaticRoute& r : it->second) {
         if (r.method != m) continue;
-        respond(c, r.tpl.status, r.tpl.headers, r.tpl.customCL, r.body.data(), r.body.size());
+        respond(c, r.tpl.status, r.tpl.headers, r.tpl.customCL, r.body.data(), r.body.size(),
+                c->h2Parent != nullptr ? &r.tpl : nullptr);
         return true;
       }
     }
@@ -6157,7 +6697,7 @@ class Server {
     size_t len = 0;
     const ParamRoute* r = findParamRoute(c->rq->path, m, seg, len);
     if (!r) return false;
-    respond(c, r->tpl.status, r->tpl.headers, r->tpl.customCL, seg, len);
+    respond(c, r->tpl.status, r->tpl.headers, r->tpl.customCL, seg, len, c->h2Parent != nullptr ? &r->tpl : nullptr);
     return true;
   }
 
@@ -6697,6 +7237,7 @@ class Server {
     uint32_t lingerLimit = static_cast<uint32_t>((kLingerMs + s->sweepMs_ - 1) / s->sweepMs_);
     if (lingerLimit == 0) lingerLimit = 1;
     std::vector<Connection*> stale;
+    std::vector<Connection*> attend;
     std::vector<Connection*> overdue;
     std::vector<Connection*> stalled;
     std::vector<Connection*> hoarding;
@@ -6862,18 +7403,29 @@ class Server {
       // taking what it asked for. Not while a handler holds its request and
       // nothing is queued for it (how long a handler takes is the
       // application's business) - on HTTP/2, while a handler holds one of
-      // its requests and no response is waiting on a window.
+      // its requests and no response is waiting on a window. (That is about
+      // what the handler has, or has been told of. A message of a call it holds
+      // that has begun to come and is not finished is its peer's to go on with,
+      // as the rest of a request is.)
       // What it holds is what it has sent and no handler has yet, and what
       // it is owed and has not taken - not the storage a buffer keeps from
       // an earlier request (an idle WebSocket's reassembly buffer, a pooled
       // request state's), which is counted and is nobody's stall.
       if (pressed && c->stallTicks >= 2 && s->arriving(c) + s->owed(c) > kHeldStale) {
         const bool owed = c->pendingWrites > 0 || (c->h2 != nullptr && c->h2->anyBlocked());
-        const bool handled = c->h2 != nullptr ? c->h2->held() > 0 : c->active;
+        const bool handled = c->h2 != nullptr ? c->h2->held() > 0 && c->h2->unfinished() <= kHeldStale : c->active;
         if (owed || !handled) {
           hoarding.push_back(c);
           continue;
         }
+      }
+      if (c->h2 != nullptr && !waits) {
+        const Tend what = s->h2Tend(c);
+        if (what == Tend::Close) {
+          stale.push_back(c);
+          continue;
+        }
+        if (what == Tend::Attend) attend.push_back(c);
       }
       // An HTTP/2 connection is busy while a handler holds one of its
       // requests; streams still waiting for the rest of a request are not
@@ -6919,6 +7471,7 @@ class Server {
 #endif
     // Mutations deferred: sendErrorAndClose/doClose can erase from conns_ (synchronously on a uv_write failure), which would invalidate the loop.
     for (Connection* c : stale) s->doClose(c);
+    for (Connection* c : attend) s->h2Attend(c);
     for (Connection* c : overdue) {
       // No usable channel for a 408 before the handshake finished.
       if (c->tls && !c->tls->handshakeDone()) s->doClose(c);
@@ -10384,12 +10937,13 @@ class Server {
   Connection* h2BatchParent_ = nullptr;  // the connection h2Batch_ is being dispatched for
   std::vector<std::pair<uint32_t, Connection*>> h2Waiters_;  // (reqId, connection) waiting for the socket to drain
   std::string h2Block_;                  // header block under construction
-  std::string h2Date_;                   // the Date field, encoded; rebuilt with the Date cache
+  h2::FieldBook h2Book_;                 // what the headers of the responses are to every connection's encoder
+  h2::Field h2Date_;                     // the Date field; made anew with the Date cache
   time_t h2DateAt_ = 0;
   // The lines every HTTP/1 response begins its header with: Date and, where
   // there is HTTP/3 beside it, Alt-Svc.
   std::string altSvcLine_;
-  std::string h2AltSvc_;  // the same, encoded for HTTP/2 (h2Head)
+  h2::Field h2AltSvc_;  // the same as a field of HTTP/2 (h2Head)
   static constexpr uint8_t kAltSvcResponses = 16;
   bool udpRefused_ = false;  // listen() failed on the UDP side
   const std::string& dateLine() {

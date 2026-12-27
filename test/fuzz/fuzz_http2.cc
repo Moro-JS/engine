@@ -14,7 +14,9 @@
 //     test/fuzz/fuzz_http2.cc -o /tmp/fuzz_http2 && \
 //   /tmp/fuzz_http2 -max_total_time=60 test/fuzz/corpus/http2
 //
-// Byte 0: the split size. Byte 1: bit 0 prepends a valid preface and
+// Byte 0: the split size (low six bits); bit 6 has the session tell gRPC calls
+// apart, bit 7 has the host take the messages of those to a path "/s..." as
+// they come. Byte 1: bit 0 prepends a valid preface and
 // SETTINGS so the fuzzer spends its time past the handshake, bits 1-2 pick
 // what the host does with a request, bit 3 gives the session limits small
 // enough for an input to reach (windows, body, header list, URI, streams),
@@ -40,7 +42,9 @@ struct FuzzHost {
   int mode = 0;
   int style = 0;
   bool pauses = false;
+  bool streams = false;
   std::vector<Stream*> held;       // kept, to be answered later
+  std::vector<Stream*> calls;      // ...whose messages are taken as they come
   std::vector<Stream*> streaming;  // answer begun, waiting for the peer's window
   std::vector<Stream*> ready;      // ...which has opened: to be finished after the feed
   uint64_t touched = 0;
@@ -53,6 +57,12 @@ struct FuzzHost {
     for (const Header& hd : st.headers) h->touched += hd.name.size() + hd.value.size();
     h->seen += std::to_string(st.id) + ' ' + st.methodStr + ' ' + st.path + '?' + st.query + ' ' +
                std::to_string(st.headers.size()) + ' ' + std::to_string(st.body.size()) + '\n';
+    if (st.streamed) {
+      h->session->hold(st, &st);
+      h->calls.push_back(&st);
+      if (h->pauses) h->session->pause();
+      return;
+    }
     switch (h->mode) {
       case 0:  // answer at once, with a body
         h->respond(st, std::string(3000, 'x'));
@@ -78,9 +88,50 @@ struct FuzzHost {
       }
     }
   }
+  // Of a call whose messages are taken as they come: whole ones, never more of
+  // them than its window, none longer than there may be.
+  static void readable(void* user, void* held) {
+    FuzzHost* h = static_cast<FuzzHost*>(user);
+    bool mine = false;
+    for (const Stream* st : h->calls) mine = mine || st == held;
+    if (!mine) abort();
+  }
+  void takeCalls(size_t limit) {
+    std::vector<Stream*> now(calls);
+    for (Stream* st : now) {
+      std::string got;
+      session->take(*st, got);
+      for (size_t at = 0; at < got.size();) {
+        if (got.size() - at < grpc::kPrefix) abort();
+        const uint32_t n = grpc::messageLength(got.data() + at);
+        if (n > limit || n > got.size() - at - grpc::kPrefix) abort();
+        at += grpc::kPrefix + n;
+      }
+      touched += got.size();
+      if (!Session::drained(*st) && st->tooLong == 0 && got.size() % 3 != 0) continue;
+      forget(calls, st);
+      answerCall(*st, got.size());
+    }
+  }
+  void answerCall(Stream& st, size_t n) {
+    std::string block;
+    if (n % 4 != 0) {
+      session->encoder().begin(block);
+      session->encoder().status(block, 200);
+      session->sendHeaders(st, block, false);
+      for (size_t i = 0; i < n % 4; i++) session->sendMessage(st, false, std::string(n % 5000, 'm').data(), n % 5000);
+      block.clear();
+    }
+    const bool waits = Session::waits(st);
+    if (!waits) session->encoder().begin(block);
+    encodeField(block, "grpc-status", "0");
+    session->release(st);
+    session->sendTrailers(st, block);
+  }
   static void aborted(void* user, void* held) {
     FuzzHost* h = static_cast<FuzzHost*>(user);
     forget(h->held, held);
+    forget(h->calls, held);
     forget(h->streaming, held);
     forget(h->ready, held);
     h->seen += "aborted\n";
@@ -146,7 +197,7 @@ struct Outcome {
 // `steady`, time stands still and nothing the host does depends on how far
 // the session has got through its input, so two runs that differ only in
 // pausing must agree.
-Outcome run(const uint8_t* data, size_t size, size_t chunk, uint8_t flags, bool pauses, bool steady) {
+Outcome run(const uint8_t* data, size_t size, size_t chunk, uint8_t flags, uint8_t calls, bool pauses, bool steady) {
   Settings settings;
   settings.maxBodySize = 64 * 1024;
   settings.maxHeaderListSize = 8 * 1024;
@@ -162,7 +213,9 @@ Outcome run(const uint8_t* data, size_t size, size_t chunk, uint8_t flags, bool 
     settings.connectionWindow = 512;
     settings.maxFrameSize = 32768;
   }
+  if (calls & 64) settings.grpcMaxMessage = (flags & 0x08) ? 600 : 40000;
   FuzzHost fh;
+  fh.streams = (calls & 128) != 0;
   fh.mode = (flags >> 1) & 3;
   fh.style = (flags >> 5) & 3;
   fh.pauses = pauses;
@@ -171,6 +224,10 @@ Outcome run(const uint8_t* data, size_t size, size_t chunk, uint8_t flags, bool 
   host.dispatch = FuzzHost::dispatch;
   host.aborted = FuzzHost::aborted;
   host.writable = FuzzHost::writable;
+  host.readable = FuzzHost::readable;
+  host.streams = [](void* u, const Stream& st) {
+    return static_cast<FuzzHost*>(u)->streams && st.path.size() > 1 && st.path[1] == 's';
+  };
   Session session(settings, host);
   fh.session = &session;
   session.start();
@@ -204,6 +261,7 @@ Outcome run(const uint8_t* data, size_t size, size_t chunk, uint8_t flags, bool 
     if (steady) continue;
     now += 1;
     fh.finishReady();
+    if (feeds % 3 == 0) fh.takeCalls(settings.grpcMaxMessage);
     drain();
     if (fh.mode == 1 && feeds % 4 == 0) {
       std::vector<Stream*> later;
@@ -227,6 +285,10 @@ Outcome run(const uint8_t* data, size_t size, size_t chunk, uint8_t flags, bool 
     later.swap(fh.held);
     for (Stream* st : later) fh.respond(*st, "tail");
     fh.finishReady();
+    fh.takeCalls(settings.grpcMaxMessage);
+    later.clear();
+    later.swap(fh.calls);
+    for (Stream* st : later) fh.answerCall(*st, 7);
     later.clear();
     later.swap(fh.streaming);
     for (Stream* st : later) fh.finish(*st);
@@ -246,19 +308,20 @@ Outcome run(const uint8_t* data, size_t size, size_t chunk, uint8_t flags, bool 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   if (size < 2) return 0;
   const size_t chunk = (data[0] % 64) + 1;
+  const uint8_t calls = data[0];
   const uint8_t flags = data[1];
   data += 2;
   size -= 2;
 
   if ((flags & 0x10) == 0) {
-    run(data, size, chunk, flags, /*pauses=*/false, /*steady=*/false);
+    run(data, size, chunk, flags, calls, /*pauses=*/false, /*steady=*/false);
     return 0;
   }
   // The host stops the session at every request and lets it go on later:
   // the same requests, the same aborts and the same bytes on the wire as
   // with a host that never stops it.
-  const Outcome plain = run(data, size, chunk, flags, /*pauses=*/false, /*steady=*/true);
-  const Outcome paused = run(data, size, chunk, flags, /*pauses=*/true, /*steady=*/true);
+  const Outcome plain = run(data, size, chunk, flags, calls, /*pauses=*/false, /*steady=*/true);
+  const Outcome paused = run(data, size, chunk, flags, calls, /*pauses=*/true, /*steady=*/true);
   if (plain.seen != paused.seen || plain.dead != paused.dead || plain.wire != paused.wire) abort();
   return 0;
 }

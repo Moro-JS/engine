@@ -112,6 +112,8 @@ struct Wire {
   std::function<void(void*)> onAborted;
   std::function<void(void*)> onWritable;
   std::function<Hold()> onWaits;
+  std::function<bool(const Stream&)> onStreams;
+  std::function<void(void*)> onReadable;
   std::vector<std::string> log;  // requests, as the host saw them
   std::vector<int64_t> order;    // streams, as their bytes went out
   size_t dispatched = 0, aborted = 0;
@@ -140,6 +142,15 @@ struct Wire {
       Wire* w = static_cast<Wire*>(u);
       CHECK(!w->inside);
       if (w->onWritable) w->onWritable(held);
+    };
+    host.streams = [](void* u, const Stream& st) {
+      Wire* w = static_cast<Wire*>(u);
+      return w->onStreams && w->onStreams(st);
+    };
+    host.readable = [](void* u, void* held) {
+      Wire* w = static_cast<Wire*>(u);
+      CHECK(!w->inside);
+      if (w->onReadable) w->onReadable(held);
     };
     host.waits = [](void* u) {
       Wire* w = static_cast<Wire*>(u);

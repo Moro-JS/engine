@@ -310,6 +310,7 @@ struct Conn {
   bool dirty = false;        // on Endpoint::dirty_
   bool proven = false;       // the client is at its address
   bool ready = false;        // the handshake is complete
+  bool minded = false;       // kept from being idle (Endpoint::mind)
   bool closeSaid = false;    // nothing more is sent (Endpoint::farewell)
   bool over = false;         // closed: freed when the endpoint is next off the stack
   // For the server's sweep: the responses' progress when it last looked, and
@@ -895,8 +896,24 @@ class Endpoint {
   }
   void sent(Conn* c) {
     if (c->over) return;
+    if ((c->session->held() != 0) != c->minded) mind(c);
     if (c->front != nullptr) host_.settled(host_.user, c);
     else partEnd(c);
+  }
+  // How long a handler takes, and how long a call is open and says nothing, is
+  // the application's business: a connection with a request that is held is not
+  // idle, as on TCP. In QUIC it is what both ends count, so the client is asked
+  // for a sign of life in time for either of them; one that is gone does not
+  // give any, and the connection ends as an idle one does.
+  void mind(Conn* c) {
+    c->minded = !c->minded;
+    uint64_t idle = options_.idleTimeoutMs != 0 ? options_.idleTimeoutMs * NGTCP2_MILLISECONDS : UINT64_MAX;
+    if (const ngtcp2_transport_params* theirs = ngtcp2_conn_get_remote_transport_params(c->quic); theirs != nullptr && theirs->max_idle_timeout != 0) {
+      idle = std::min<uint64_t>(idle, theirs->max_idle_timeout);
+    }
+    if (idle == UINT64_MAX) return;
+    ngtcp2_conn_set_keep_alive_timeout(c->quic, c->minded ? std::max<uint64_t>(idle / 2, NGTCP2_MILLISECONDS) : UINT64_MAX);
+    schedule(c);
   }
 
   // ---- connections that begin ----
