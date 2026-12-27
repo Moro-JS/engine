@@ -459,8 +459,11 @@ selectTls(library: 'boringssl' | 'openssl' | 'auto', ssl?: ServeOptions['ssl']):
   Up to 1.2.3 a TLS connection was closed right after its `close_notify`.
 - **Entering a callback**: `onRequest`, `onRequestBatch`, `onAborted` and
   `onWritable` are called with `this` the global object, inside a Node
-  callback scope on one resource object per server
-  (`capabilities.callbackScope`). What one of them throws is caught and
+  callback scope (`capabilities.callbackScope`) with a resource object of its
+  own (1.4.3: what `AsyncLocalStorage.enterWith()` is given ends with the
+  callback; the requests of one `onRequestBatch` call share it, and an
+  application that runs code of others for each puts an `AsyncResource` around
+  every one). What one of them throws is caught and
   logged to stderr (`[morojs-engine] handler threw: …`, or
   `[morojs-engine] onRequestBatch threw: …`); the request stays open and can
   still be answered. The loader enters them through a small function of its

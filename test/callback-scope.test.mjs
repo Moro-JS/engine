@@ -2,12 +2,18 @@
 // so a response sent from a microtask or a nextTick queued during dispatch
 // goes out when the callback returns - not at the next unrelated timer.
 //
+// And each callback has a context of its own, as one of Node's has: what one
+// request puts in an AsyncLocalStorage is not there for the next.
+//
 // Without the scope this test hangs: the engine's plain V8 call never drains
 // the microtask queue, the `.then` below never runs, and the socket times
 // out. With it the reply arrives in well under the 2s budget.
 import { test } from 'node:test';
 import assert from 'node:assert';
 import net from 'node:net';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import engine from '../packages/engine/index.mjs';
 
 function raw(port, reqLine, timeoutMs = 2000) {
@@ -26,6 +32,24 @@ function raw(port, reqLine, timeoutMs = 2000) {
 }
 
 const req = (path) => `GET ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n`;
+
+// One text message on a WebSocket of its own; resolves with the first bytes that answer it.
+function wsMessage(port, text) {
+  return new Promise((resolve, reject) => {
+    const sock = net.connect(port, '127.0.0.1', () =>
+      sock.write('GET / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n')
+    );
+    sock.on('error', reject);
+    sock.once('data', () => {
+      // (Masked with zeros, which leaves the text as it is.)
+      sock.write(Buffer.concat([Buffer.from([0x81, 0x80 | text.length, 0, 0, 0, 0]), Buffer.from(text)]));
+      sock.once('data', (answer) => {
+        resolve(answer);
+        sock.destroy();
+      });
+    });
+  });
+}
 
 test('probe advertises callbackScope', () => {
   assert.strictEqual(engine.probe().capabilities?.callbackScope, true);
@@ -146,10 +170,9 @@ test('a throwing handler is reported and swallowed; its queued work runs; a thro
 });
 
 // What a callback sees of the call itself: `this` is the global object, and
-// the execution resource (async_hooks) is one object per server, the same in
-// every callback of that server and different from another server's - for
-// onRequest with and without batching, and for onAborted.
-test('callbacks run with this === globalThis and one execution resource per server', async () => {
+// the execution resource (async_hooks) is an object that no other callback has -
+// for onRequest with and without batching, and for onAborted.
+test('callbacks run with this === globalThis and each on an execution resource of its own', async () => {
   const { executionAsyncResource } = await import('node:async_hooks');
   const seen = [];
   const make = (tag, batch) => {
@@ -219,13 +242,8 @@ test('callbacks run with this === globalThis and one execution resource per serv
   }
   assert.ok(seen.some((e) => e.cb === 'onAborted'), 'no onAborted was seen');
   for (const e of seen) assert.strictEqual(e.self, globalThis, `${e.tag} ${e.cb}: this is not the global object`);
-  const byTag = new Map();
-  for (const e of seen) {
-    if (!byTag.has(e.tag)) byTag.set(e.tag, e.res);
-    assert.strictEqual(e.res, byTag.get(e.tag), `${e.tag} ${e.cb}: a different execution resource`);
-  }
-  assert.notStrictEqual(byTag.get('a'), byTag.get('b'));
-  assert.notStrictEqual(byTag.get('a'), globalThis);
+  assert.strictEqual(new Set(seen.map((e) => e.res)).size, seen.length, 'two callbacks had the same execution resource');
+  assert.ok(seen.every((e) => e.res !== globalThis && typeof e.res === 'object'));
 });
 
 // The engine enters onRequest, onRequestBatch, onAborted and onWritable
@@ -424,4 +442,81 @@ test('close() from deep in the stack: every abort delivered or reported, and clo
   assert.equal(totals.closeThrew, 0, 'close() threw');
   assert.equal(totals.delivered + reported, totals.owed, `aborts neither delivered nor reported: ${JSON.stringify({ ...totals, reported })}`);
   assert.ok(reported > 0, 'the sweep never reached the depths where something runs out of stack');
+});
+
+// Everybody on a connection of their own, one after the other. (An application
+// that keeps the user of a request with enterWith() had the last one that logged
+// in for every later request without a login, before Node.js 24: every callback
+// ran on the same resource object, and that is where it was kept.)
+test('what a request enters in an AsyncLocalStorage is not there for the next', async () => {
+  const user = new AsyncLocalStorage();
+  const answer = (reqId, path) => {
+    const before = user.getStore() ?? 'nobody';
+    if (path.startsWith('/login/')) user.enterWith(path.slice(7));
+    // ...and is there for the rest of this one, whatever it waits for.
+    setTimeout(() => engine.respond(reqId, 200, null, `${before}, then ${user.getStore() ?? 'nobody'}`), 5);
+  };
+  const buffers = {};
+  const kinds = {
+    onRequest: { onRequest: (reqId, _method, path) => answer(reqId, path) },
+    onRequestBatch: {
+      onRequest() {},
+      onRequestBatch() {
+        const { descriptors: d, paths } = buffers.of;
+        answer(d[0], d[2] === 0xffffffff ? engine.getPath(d[0]) : paths[d[2]]);
+      },
+    },
+  };
+  if (engine.probe().capabilities?.batchDispatch !== true) delete kinds.onRequestBatch;
+  for (const [kind, callbacks] of Object.entries(kinds)) {
+    const sid = engine.serve({ onAborted() {}, ...callbacks });
+    if (kind === 'onRequestBatch') buffers.of = engine.getBatchBuffers(sid);
+    const port = engine.listen(sid, '127.0.0.1', 0);
+    try {
+      const said = [];
+      for (const path of ['/', '/login/alice', '/', '/login/bob', '/']) said.push((await raw(port, req(path))).body.split('\r\n\r\n')[1]);
+      assert.deepStrictEqual(said, ['nobody, then nobody', 'nobody, then alice', 'nobody, then nobody', 'nobody, then bob', 'nobody, then nobody'], kind);
+    } finally {
+      engine.close(sid);
+    }
+  }
+});
+
+test('nor what a WebSocket message does, for another socket', async () => {
+  const user = new AsyncLocalStorage();
+  const said = [];
+  const sid = engine.serve({
+    onRequest: (reqId) => void engine.upgradeToWebSocket(reqId),
+    onAborted() {},
+    onWsOpen: () => said.push(`open: ${user.getStore() ?? 'nobody'}`),
+    onWsMessage(wsId, text) {
+      said.push(`${text}: ${user.getStore() ?? 'nobody'}`);
+      if (text === 'login') user.enterWith('alice');
+      engine.wsSend(wsId, 'ok', false);
+    },
+    onWsClose: () => said.push(`close: ${user.getStore() ?? 'nobody'}`),
+  });
+  const port = engine.listen(sid, '127.0.0.1', 0);
+  try {
+    for (const text of ['login', 'who']) {
+      await wsMessage(port, text);
+      while (said.length % 3 !== 0) await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.deepStrictEqual(said, ['open: nobody', 'login: nobody', 'close: nobody', 'open: nobody', 'who: nobody', 'close: nobody']);
+  } finally {
+    engine.close(sid);
+  }
+});
+
+// Node.js 24 keeps contexts elsewhere, and can be told not to.
+const older = process.allowedNodeEnvironmentFlags.has('--no-async-context-frame') && Number.parseInt(process.versions.node, 10) >= 24;
+test('the same with --no-async-context-frame', { skip: older && !process.env.MORO_CONTEXT_CHILD ? false : 'for Node.js 24 and later' }, () => {
+  for (const [args, env] of [[['--no-async-context-frame'], {}], [[], { NODE_OPTIONS: '--no-async-context-frame' }]]) {
+    const child = spawnSync(process.execPath, [...args, '--test-name-pattern=AsyncLocalStorage|WebSocket', fileURLToPath(import.meta.url)], {
+      env: { ...process.env, NODE_TEST_CONTEXT: undefined, MORO_CONTEXT_CHILD: '1', ...env },
+      encoding: 'utf8',
+      timeout: 20000,
+    });
+    assert.strictEqual(child.status, 0, child.stdout + child.stderr);
+  }
 });

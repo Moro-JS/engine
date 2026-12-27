@@ -113,8 +113,8 @@ struct JsServer {
   // The read in progress, the innermost one; null outside of one.
   WsRead* wsRead = nullptr;
   Server* server;
-  // The resource object of the Node callback scope every trampoline into JS
-  // opens (CallbackScopeFor): one per server, no per-request allocation.
+  // What the resource object of each callback into JS is a copy of
+  // (callbackResource).
   Global<Object> asyncResource;
   uint32_t id = 0;
   // Set by the environment cleanup hook: the isolate is being torn down and
@@ -795,6 +795,19 @@ static void printThrown(Isolate* iso, Local<Value> value, const char* where) {
   fprintf(stderr, "[morojs-engine] %s threw: %s\n", where, s);
 }
 
+// The object a callback into JS runs on (async_hooks' execution resource). Each
+// callback has its own, as each of Node's has: an AsyncLocalStorage keeps on it
+// what enterWith() is given (before Node.js 24, or with --no-async-context-frame),
+// and so do tools that follow a request themselves. With one object for a server
+// that stayed: an application that entered the user of a request there had that
+// user in every later request without one, whoever sent it.
+//
+// A copy of an empty object is the cheapest there is, and can be made with no
+// context entered.
+static inline Local<Object> callbackResource(JsServer* js, Isolate* iso) {
+  return js->asyncResource.Get(iso)->Clone();
+}
+
 // Every trampoline into JS runs inside a Node callback scope - the scope Node
 // itself opens around its own I/O callbacks. When the OUTERMOST scope closes,
 // Node runs the process.nextTick queue and drains V8's microtask queue.
@@ -806,9 +819,7 @@ static void printThrown(Isolate* iso, Local<Value> value, const char* where) {
 // inside close()) drain nothing themselves; the outermost one does. Cost per
 // call: an async-context push/pop and, with an empty queue, one cheap check.
 inline CallbackScopeFor::CallbackScopeFor(JsServer* js, Isolate* iso)
-    : scope(iso,
-            js->asyncResource.IsEmpty() ? Object::New(iso) : js->asyncResource.Get(iso),
-            node::async_context{0, 0}) {}
+    : scope(iso, callbackResource(js, iso), node::async_context{0, 0}) {}
 
 // The path argument of onRequest: the interned string when the path is one
 // the cache holds or can take (see JsServer).
@@ -824,7 +835,7 @@ static Local<String> pathStringFor(JsServer* js, Isolate* iso, const std::string
 
 // A callback the loader wrapped in a trampoline (JsServer::viaTrampoline) is
 // entered through node::MakeCallback: the same callback scope as
-// CallbackScopeFor - the server's resource object, the nextTick queue and the
+// CallbackScopeFor - the resource object, the nextTick queue and the
 // microtasks drained when the outermost scope closes - kept on the stack,
 // where node::CallbackScope allocates one per call. No TryCatch here: what
 // the application's callback throws is caught and reported by the trampoline
@@ -917,7 +928,7 @@ static void invokeJs(JsServer* js, Global<Function>& fn, uint32_t reqId,
     argv[2] = pathStringFor(js, iso, path);
     argc = 3;
   }
-  (void)node::MakeCallback(iso, js->asyncResource.Get(iso), fn.Get(iso), argc, argv,
+  (void)node::MakeCallback(iso, callbackResource(js, iso), fn.Get(iso), argc, argv,
                            node::async_context{0, 0});
 }
 
@@ -1054,7 +1065,7 @@ static void cbOnRequestBatch(void* user, Connection* c, uint32_t count) {
   ThreadState& t = threadState();
   JsServer* const outer = t.batchJs;
   t.batchJs = js;
-  (void)node::MakeCallback(iso, js->asyncResource.Get(iso), js->onRequestBatch.Get(iso), 1, argv,
+  (void)node::MakeCallback(iso, callbackResource(js, iso), js->onRequestBatch.Get(iso), 1, argv,
                            node::async_context{0, 0});
   t.batchJs = outer;
   js->server->batchLoopReturned();
