@@ -126,3 +126,4 @@ export let wsGetHeaders = (...a) => (wsGetHeaders = engine.wsGetHeaders)(...a);
 export let wsGetQuery = (...a) => (wsGetQuery = engine.wsGetQuery)(...a);
 export let wsGetRemoteAddress = (...a) => (wsGetRemoteAddress = engine.wsGetRemoteAddress)(...a);
 export let trimMemory = (...a) => (trimMemory = engine.trimMemory)(...a);
+export let asyncContext = (...a) => (asyncContext = engine.asyncContext)(...a);

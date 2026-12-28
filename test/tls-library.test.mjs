@@ -580,6 +580,20 @@ describe('a TLS configuration BoringSSL does not support', { skip }, () => {
     assert.equal(value.tls.library, 'boringssl');
   });
 
+  it('but not asyncContext(), which is about the thread and goes with either', { ...T, skip: needBoth }, () => {
+    const { value } = child(`
+      ${PRELUDE}
+      const { asyncContext } = engine;
+      const before = typeof asyncContext();
+      const r = attempt(() => engine.serve(cb, { ssl: ssl({ ciphersuites: ${JSON.stringify(CCM)} }) }));
+      if (r.ok !== undefined) engine.close(r.ok);
+      return { ...r, tls: engine.probe().tls, before, after: typeof asyncContext() };
+    `);
+    assert.equal(value.error, undefined);
+    assert.equal(value.tls.reason, 'fallback');
+    assert.equal(value.after, value.before);
+  });
+
   it('a configuration wrong for both libraries is the plain error, on BoringSSL', { ...T, skip: needBoth }, () => {
     const { value } = child(`
       ${PRELUDE}

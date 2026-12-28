@@ -162,6 +162,38 @@ describe('HTTP/3', { skip: available ? false : 'this binary has no HTTP/3' }, ()
     }
   });
 
+  // The system gives out numbers for TCP and for UDP each by itself. Where none was
+  // found that is free on both (Windows keeps a hundred in a row for itself, and
+  // gives them out in order), HTTP/3 was on another port than listen() said, and
+  // no client was ever answered there.
+  const noFaults = engine?.probe().testFaults ? false : 'needs the fault points of the sanitizer build (node tools/build.mjs --sanitize)';
+  it('any port is one port, on TCP and on UDP, also when none is found that is free on both', { ...T, skip: noFaults }, async () => {
+    process.env.MORO_ENGINE_TEST_NO_COMMON_PORT = '1';
+    try {
+      for (let up = 0; up < 5; ) {
+        const id = engine.serve({ onRequest: reqId => engine.respond(reqId, 200, null, 'ok') }, { ssl: sslFileOptions(), http3: true });
+        try {
+          let port;
+          try {
+            port = engine.listen(id, '127.0.0.1', 0);
+          } catch (error) {
+            assert.equal(error.code, 'EADDRINUSE'); // (the one of UDP is taken on TCP: then there is no server)
+            continue;
+          }
+          const c = await H3Client.connect({ port });
+          assert.equal((await c.request({ path: '/' })).status, 200);
+          c.destroy();
+          assert.equal(parseH1(await rawTlsRequest(port, 'GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n')).status, 200);
+          up++;
+        } finally {
+          engine.close(id);
+        }
+      }
+    } finally {
+      delete process.env.MORO_ENGINE_TEST_NO_COMMON_PORT;
+    }
+  });
+
   it('a request is what an HTTP/1 request is to the handler', T, async () => {
     let seen;
     await withH3(

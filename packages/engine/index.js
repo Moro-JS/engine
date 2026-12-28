@@ -674,6 +674,26 @@ function updateSsl(serverId, ssl) {
   return loaded.module.updateSsl(serverId, withNodeTlsPolicy(ssl));
 }
 
+// asyncContext() reads what V8 carries along with a promise. That is where Node.js
+// keeps what an AsyncLocalStorage holds, but only from 24 on and not with
+// --no-async-context-frame, so it is tried out before it is handed out. Where it
+// sees nothing, each call says "something, and not what there was before". (Tried
+// in a scope of its own: run() leaves a trace behind.)
+function contextReader(binding) {
+  const read = binding.asyncContext;
+  if (typeof read === 'function') {
+    const { AsyncLocalStorage, AsyncResource } = require('async_hooks');
+    const sees = new AsyncResource('MOROENGINE').runInAsyncScope(() => {
+      const storage = new AsyncLocalStorage();
+      const held = storage.run(true, () => read());
+      storage.disable();
+      return held !== undefined;
+    });
+    if (sees) return read;
+  }
+  return () => ({});
+}
+
 // The native binding's function exports (src/binding.cpp Initialize; mirrored by
 // the ESM named exports in index.mjs). ONLY these names force a native load —
 // anything else reads as undefined without loading, so `require`/`import` of
@@ -734,6 +754,7 @@ const NATIVE_API = new Set([
   'wsGetQuery',
   'wsGetRemoteAddress',
   'trimMemory',
+  'asyncContext',
 ]);
 
 module.exports = new Proxy(
@@ -754,6 +775,11 @@ module.exports = new Proxy(
         if (prop === 'serve') {
           target.serve = serve;
           return serve;
+        }
+        if (prop === 'asyncContext') {
+          // (About the thread, not about a server: it goes with either binary.)
+          target.asyncContext = contextReader(binding);
+          return target.asyncContext;
         }
         handedOut.add(prop);
         const fn = prop === 'updateSsl' && typeof binding.updateSsl === 'function' ? updateSsl : binding[prop];

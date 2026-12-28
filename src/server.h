@@ -920,6 +920,12 @@ class Server {
         udpRefused_ = true;
         return fail(r);
       }
+      // TCP is to have the same number, or there is no server. (Where none was
+      // found that is free on both, the two would each be given one of their
+      // own, and HTTP/3 clients ask at the one of TCP.)
+      const uint16_t taken = h3_->portAsBound();
+      if (addr.ss_family == AF_INET6) reinterpret_cast<sockaddr_in6*>(&addr)->sin6_port = taken;
+      else reinterpret_cast<sockaddr_in*>(&addr)->sin_port = taken;
     }
 #endif
 #if defined(__linux__)

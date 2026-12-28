@@ -31,15 +31,17 @@ const all = (re, text, group = 1) => {
 const uniq = (a) => [...new Set(a)];
 // Served by the loader itself (never load the binding), and binding rows the
 // loader uses internally (leading underscore): neither is "native API".
-const loaderOnly = (n) => n !== 'probe' && n !== 'selectTls' && !n.startsWith('_');
+const loaderOnly = (n) => n !== 'probe' && n !== 'selectTls' && n !== 'version' && !n.startsWith('_');
 
 // ---- native function exports ------------------------------------------------
 
 // binding.cpp: NODE_SET_METHOD(exports, "name", Fn) today; a `{"name", ...}`
 // row inside a kExports[] table is accepted too (the fast-call registration
-// table replaces the NODE_SET_METHOD list).
+// table replaces the NODE_SET_METHOD list), and so is a function that is not the
+// engine's but V8's: exports->Set(context, str(iso, "name"), ...).
 const bindingFns = uniq([
   ...all(/NODE_SET_METHOD\(exports,\s*"(\w+)"/g, binding),
+  ...all(/exports->Set\(context,\s*str\(iso,\s*"(\w+)"\)/g, binding),
   ...all(/^\s*\{"(\w+)",\s*[A-Za-z_]\w*/gm, binding.slice(binding.indexOf('kExports[]') === -1 ? binding.length : binding.indexOf('kExports[]'))),
 ]).filter(loaderOnly);
 

@@ -92,33 +92,51 @@ struct UdpAddr {
 // A port number that nobody has on `addr`, on TCP or on UDP: for a server that
 // is on both and was told to take any (port 0). The system gives out numbers
 // for one of them at a time, and the one it gives for TCP may be some client's
-// on UDP. Found by binding both and letting go; 0 when that keeps failing.
+// on UDP. Or it may be nobody's to have: Windows sets aside a hundred UDP ports
+// in a row for its virtual networks, and gives out numbers in order, so that one
+// attempt after the other can end there. So the two take turns in being asked.
+// Found by binding both and letting go; 0 when that keeps failing.
 inline uint16_t portFreeOnBoth(const sockaddr* addr) {
 #if defined(_WIN32)
-  const auto drop = [](SOCKET s) { ::closesocket(s); };
-  constexpr SOCKET none = INVALID_SOCKET;
+  using Fd = SOCKET;
+  constexpr Fd none = INVALID_SOCKET;
+  const auto drop = [](Fd s) { ::closesocket(s); };
 #else
-  const auto drop = [](int s) { ::close(s); };
-  constexpr int none = -1;
+  using Fd = int;
+  constexpr Fd none = -1;
+  const auto drop = [](Fd s) { ::close(s); };
+#endif
+#if defined(MORO_ENGINE_TEST_FAULTS)
+  if (std::getenv("MORO_ENGINE_TEST_NO_COMMON_PORT")) return 0;
 #endif
   UdpAddr at;
-  for (int attempt = 0; attempt < 32; attempt++) {
+  const auto take = [&](int type) {
+    const Fd s = ::socket(addr->sa_family, type, 0);
+    if (s == none) return none;
+#if defined(_WIN32)
+    // Otherwise a socket on every address gets a number that another one has on
+    // one of them, and what is sent there is the other's. (And every address is
+    // those of IPv4 as well, as it is for the server.)
+    const int on = 1, off = 0;
+    ::setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&on), sizeof(on));
+    if (addr->sa_family == AF_INET6) ::setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&off), sizeof(off));
+#endif
+    if (::bind(s, &at.sa, at.len) == 0) return s;
+    drop(s);
+    return none;
+  };
+  for (int attempt = 0; attempt < 64; attempt++) {
     at.set(addr);
-    const auto tcp = ::socket(addr->sa_family, SOCK_STREAM, 0);
-    if (tcp == none) return 0;
-    bool fits = false;
-    if (::bind(tcp, &at.sa, at.len) == 0) {
-      socklen_t len = sizeof(at.in6);
-      if (::getsockname(tcp, &at.sa, &len) == 0) {
-        const auto udp = ::socket(addr->sa_family, SOCK_DGRAM, 0);
-        if (udp != none) {
-          fits = ::bind(udp, &at.sa, at.len) == 0;
-          drop(udp);
-        }
-      }
-    }
-    drop(tcp);
-    if (fits) return at.v6() ? at.in6.sin6_port : at.in4.sin_port;  // (in network order, as it goes back in)
+    const bool tcpFirst = attempt % 2 == 0;
+    const Fd one = take(tcpFirst ? SOCK_STREAM : SOCK_DGRAM);
+    if (one == none) continue;
+    socklen_t len = sizeof(at.in6);
+    Fd other = none;
+    if (::getsockname(one, &at.sa, &len) == 0) other = take(tcpFirst ? SOCK_DGRAM : SOCK_STREAM);
+    drop(one);
+    if (other == none) continue;
+    drop(other);
+    return at.v6() ? at.in6.sin6_port : at.in4.sin_port;  // (in network order, as it goes back in)
   }
   return 0;
 }

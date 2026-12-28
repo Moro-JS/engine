@@ -999,6 +999,23 @@ export function wsGetRemoteAddress(wsId: number): string | undefined;
  */
 export function trimMemory(): void;
 
+/**
+ * What all AsyncLocalStorages hold where this is called, as one opaque value
+ * (engine >= 1.4.4): undefined while there is nothing, else an object that is
+ * the same one for as long as nothing changes. Only compare it. It costs about a
+ * nanosecond, so it can be asked for every request.
+ *
+ * For a framework that runs code of others for the requests of one
+ * onRequestBatch call. They share a callback, and what one of them gives
+ * AsyncLocalStorage.enterWith() is there for the next, unless that is run in an
+ * AsyncResource of its own. It need not be for as long as this value is the one
+ * from before the first.
+ *
+ * Where it cannot be told, before Node.js 24 and with --no-async-context-frame,
+ * every call returns a new object.
+ */
+export function asyncContext(): object | undefined;
+
 /** Non-throwing load diagnostics. Never throws. */
 export function probe(): EngineProbeResult;
 /**
@@ -1089,6 +1106,7 @@ declare const engine: {
   wsGetQuery: typeof wsGetQuery;
   wsGetRemoteAddress: typeof wsGetRemoteAddress;
   trimMemory: typeof trimMemory;
+  asyncContext: typeof asyncContext;
   probe: typeof probe;
   selectTls: typeof selectTls;
   version: string;

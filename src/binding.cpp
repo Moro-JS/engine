@@ -3399,6 +3399,20 @@ static void Initialize(Local<Object> exports, Local<Value> module,
     (void)exports->Set(context, name, fn).FromMaybe(false);
   }
 
+  // asyncContext(): what the AsyncLocalStorages hold, by V8's own function for it -
+  // the one Node.js reads it with. V8 compiles a call of that to a single load;
+  // one into the engine would have to make a handle. The loader sees whether it
+  // is where this Node.js keeps them (contextReader).
+#if MORO_V8_AT_LEAST(13, 6)  // Node 24
+  Local<Value> held;
+  if (context->GetExtrasBindingObject()
+          ->Get(context, str(iso, "getContinuationPreservedEmbedderData"))
+          .ToLocal(&held) &&
+      held->IsFunction()) {
+    (void)exports->Set(context, str(iso, "asyncContext"), held).FromMaybe(false);
+  }
+#endif
+
 #if defined(MORO_ENGINE_TEST_FAULTS)
   // Test builds only: turns the thread's event loop once from inside a
   // handler, which no JavaScript can do and some addons do.

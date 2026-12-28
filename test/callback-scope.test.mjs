@@ -11,7 +11,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert';
 import net from 'node:net';
-import { AsyncLocalStorage } from 'node:async_hooks';
+import { AsyncLocalStorage, AsyncResource } from 'node:async_hooks';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import engine from '../packages/engine/index.mjs';
@@ -503,6 +503,91 @@ test('nor what a WebSocket message does, for another socket', async () => {
       while (said.length % 3 !== 0) await new Promise((resolve) => setTimeout(resolve, 5));
     }
     assert.deepStrictEqual(said, ['open: nobody', 'login: nobody', 'close: nobody', 'open: nobody', 'who: nobody', 'close: nobody']);
+  } finally {
+    engine.close(sid);
+  }
+});
+
+// What a framework goes by that runs the code of others for each request of a batch.
+// (Before Node.js 24, and where it is told to keep contexts as those did, the engine
+// does not see them. It says "something else than before" then, each time.)
+const seesContexts = Number.parseInt(process.versions.node, 10) >= 24 && !`${process.execArgv} ${process.env.NODE_OPTIONS}`.includes('--no-async-context-frame');
+
+test('asyncContext() is the same value until an AsyncLocalStorage changes', async () => {
+  const user = new AsyncLocalStorage();
+  const seen = [];
+  const sid = engine.serve({
+    async onRequest(reqId) {
+      const at = { before: engine.asyncContext() };
+      [at.run, at.runAgain] = user.run('alice', () => [engine.asyncContext(), engine.asyncContext()]);
+      user.enterWith('bob');
+      at.entered = engine.asyncContext();
+      await null;
+      at.later = engine.asyncContext();
+      seen.push(at);
+      engine.respond(reqId, 200, null, 'ok');
+    },
+    onAborted() {},
+  });
+  const port = engine.listen(sid, '127.0.0.1', 0);
+  try {
+    for (let i = 0; i < 2; i++) await raw(port, req('/'));
+  } finally {
+    engine.close(sid);
+  }
+  assert.strictEqual(seen.length, 2);
+  for (const { before, run, runAgain, entered, later } of seen) {
+    for (const held of [run, entered]) assert.strictEqual(typeof held, 'object');
+    assert.notStrictEqual(entered, run);
+    if (seesContexts) assert.deepStrictEqual([before, runAgain === run, later === entered], [undefined, true, true]);
+    else assert.strictEqual(new Set([before, run, runAgain, entered, later, undefined]).size, 6);
+  }
+});
+
+test('with asyncContext() the requests of one batch do not see what others gave an AsyncLocalStorage', async () => {
+  if (engine.probe().capabilities?.batchDispatch !== true) return;
+  const user = new AsyncLocalStorage();
+  const said = [];
+  let buffers = null;
+  let batches = 0;
+  let apart = 0;
+  const answer = (reqId, path) => {
+    said.push(user.getStore() ?? 'nobody');
+    if (path !== '/') user.enterWith(path);
+    engine.respond(reqId, 200, null, 'ok');
+  };
+  const sid = engine.serve({
+    onRequest: (reqId) => answer(reqId, '/'),
+    onRequestBatch(count) {
+      const { descriptors: d, control, paths } = buffers;
+      const before = engine.asyncContext();
+      const first = new AsyncResource('FIRST');
+      batches++;
+      for (let i = 0; ; ) {
+        const reqId = d[3 * i];
+        const path = d[3 * i + 2] === 0xffffffff ? engine.getPath(reqId) : paths[d[3 * i + 2]];
+        if (engine.asyncContext() === before) answer(reqId, path);
+        else {
+          apart++;
+          first.runInAsyncScope(() => new AsyncResource('REQUEST')).runInAsyncScope(answer, undefined, reqId, path);
+        }
+        const next = control[0];
+        if (next === i) return i + 1;
+        if (next >= count) return count;
+        i = next;
+      }
+    },
+    onAborted() {},
+  });
+  buffers = engine.getBatchBuffers(sid);
+  const port = engine.listen(sid, '127.0.0.1', 0);
+  try {
+    const paths = ['/', '/', '/alice', '/', '/bob', '/', '/'];
+    const all = paths.map((path, i) => req(path).replace('close', i === paths.length - 1 ? 'close' : 'keep-alive'));
+    await raw(port, all.join(''));
+    assert.deepStrictEqual(said, paths.map(() => 'nobody'));
+    // (Nothing to keep apart up to the first that entered something.)
+    if (batches === 1) assert.strictEqual(apart, seesContexts ? 4 : 7);
   } finally {
     engine.close(sid);
   }

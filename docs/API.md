@@ -463,7 +463,12 @@ selectTls(library: 'boringssl' | 'openssl' | 'auto', ssl?: ServeOptions['ssl']):
   own (1.4.3: what `AsyncLocalStorage.enterWith()` is given ends with the
   callback; the requests of one `onRequestBatch` call share it, and an
   application that runs code of others for each puts an `AsyncResource` around
-  every one). What one of them throws is caught and
+  every one. From 1.4.4 on it need not, for as long as `asyncContext()` returns
+  what it did before the first: `undefined` while no `AsyncLocalStorage` holds
+  anything, else one opaque object until one of them changes. It takes a
+  nanosecond, an `AsyncResource` fifteen and an object for the garbage collector.
+  Before Node.js 24, and with `--no-async-context-frame`, it returns a new object
+  each time). What one of them throws is caught and
   logged to stderr (`[morojs-engine] handler threw: …`, or
   `[morojs-engine] onRequestBatch threw: …`); the request stays open and can
   still be answered. The loader enters them through a small function of its
@@ -644,6 +649,7 @@ wsGetHeaders(wsId): string[] | undefined;        // the handshake's headers, que
 wsGetQuery(wsId): string | undefined;            // for the socket's lifetime
 wsGetRemoteAddress(wsId): string | undefined;
 trimMemory(): void;                              // once per isolate after start-up: see "Memory"
+asyncContext(): object | undefined;              // 1.4.4: what the AsyncLocalStorages hold: see "Entering a callback"
 // serve() callbacks gain: onWsOpen(wsId, path), onWsMessage(wsId, data, isBinary),
 // onWsClose(wsId, code)
 ```

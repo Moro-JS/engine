@@ -488,6 +488,10 @@ class Endpoint {
   }
   bool isOpen() const { return handles_ != 0; }
   int port() const { return socket_.bound().port(); }
+  uint16_t portAsBound() const {  // (in network order)
+    const UdpAddr& at = socket_.bound();
+    return at.v6() ? at.in6.sin6_port : at.in4.sin_port;
+  }
 
   // New certificates, for the connections that begin from now on.
   void updateTls(TlsContext&& tls) { tls_ = std::move(tls); }
