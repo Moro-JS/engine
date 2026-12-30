@@ -11,7 +11,7 @@ import { after, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
 import crypto from 'node:crypto';
-import { AsyncLocalStorage } from 'node:async_hooks';
+import { AsyncLocalStorage, AsyncResource } from 'node:async_hooks';
 import { createRequire } from 'node:module';
 import { spawn } from 'node:child_process';
 import engine from '../packages/engine/index.mjs';
@@ -168,6 +168,19 @@ const shares = await (async () => {
   return (turns()?.shared ?? 0) > was;
 })();
 const skipCounts = shares ? false : `calls are not shared here (${probe.transport}, ${process.version})`;
+// ... and whether they are inside a test. In the versions of Node.js 24 before
+// 24.24 its test runner has an init hook (async_hooks) from the first test on,
+// and with such a hook nothing is shared, whoever has it ("tools that watch").
+// Then there is nothing to count; what the clients get is looked at all the
+// same. (Asked the way the package does it: see initHooked() in its index.js.)
+const counted = () => {
+  try {
+    new AsyncResource('', { triggerAsyncId: 0, requireManualDestroy: true });
+    return shares;
+  } catch {
+    return false;
+  }
+};
 const expected = probe.transport === 'epoll' && Number(process.versions.node.split('.')[0]) >= 24 && !process.execArgv.includes('--no-async-context-frame') && process.env.MORO_ENGINE_SHARED !== '0' && process.env.MORO_ENGINE_BATCH !== '0' && process.env.MORO_ENGINE_NOTIFY !== 'sync' && process.env.MORO_ENGINE_DISPATCH !== 'scope';
 
 it('calls are shared where they can be', () => assert.equal(shares, expected));
@@ -189,8 +202,10 @@ describe('one call for the requests of several connections', () => {
       await waitFor(() => list.every((c) => c.responses.length === 2), 'answered');
       const now = turns();
       list.forEach((c, i) => assert.deepEqual(c.responses[1], { status: 200, body: `0 /p${i % 5} q=${i} ${i}` }));
-      assert.equal(now.sharedSockets - was.sharedSockets, 12);
-      assert.ok(now.shared - was.shared <= 2, `${now.shared - was.shared} calls for twelve requests of one turn`);
+      if (counted()) {
+        assert.equal(now.sharedSockets - was.sharedSockets, 12);
+        assert.ok(now.shared - was.shared <= 2, `${now.shared - was.shared} calls for twelve requests of one turn`);
+      }
       srv.close();
     });
 
@@ -540,8 +555,10 @@ describe('WebSocket messages of several connections', () => {
     await waitFor(() => list.every((c) => c.frames.length === 1), 'echoed');
     const now = turns();
     list.forEach((c, i) => assert.deepEqual(c.frames, [{ op: 1, data: `from ${i}` }]));
-    assert.equal(now.sharedSockets - was.sharedSockets, 12);
-    assert.ok(now.shared - was.shared <= 2);
+    if (counted()) {
+      assert.equal(now.sharedSockets - was.sharedSockets, 12);
+      assert.ok(now.shared - was.shared <= 2);
+    }
     srv.close();
   });
 
@@ -985,7 +1002,7 @@ describe('with the fault points of a test build', { skip: probe.transport !== 'e
       await waitFor(() => list.every((c) => c.responses.length === 2 * round), 'answered');
       await delay(2);
       for (let i = 0; i < 18; i += 3) assert.deepEqual(log.slice(i + 1, i + 3), ['tick of a handler', 'promise of a handler']);
-      if (shares) assert.ok(turns().shared > was);
+      if (counted()) assert.ok(turns().shared > was);
     }
     srv.close();
   });

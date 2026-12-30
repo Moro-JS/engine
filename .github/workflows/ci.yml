@@ -386,9 +386,12 @@ jobs:
             build/boringssl
             build/ngtcp2
           key: libraries-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('tools/boringssl.json', 'tools/boringssl.mjs', 'tools/ngtcp2.json', 'tools/ngtcp2.mjs') }}
+      # Not an older 24: until 24.24 Node's test runner has an async_hooks init
+      # hook of its own while tests run, and then no call is shared
+      # (test/shared-calls.test.mjs) - the sanitizers would hardly see that code.
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
-          node-version: 24
+          node-version: '>=24.24 <25'
       - name: Build addon with ASan/UBSan
         run: node tools/build.mjs --sanitize
       - name: Every node --test suite against the sanitized addon
