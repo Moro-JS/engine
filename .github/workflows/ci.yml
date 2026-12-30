@@ -353,13 +353,17 @@ jobs:
       matrix:
         transport: [epoll, uv, uring]
         every_turn: ['']
-        # The epoll transport once more with every turn served in batches: they
-        # begin at sixteen ready sockets, and most tests have one or two.
+        # The epoll transport once more with every turn served in batches and
+        # every read in a shared call: they begin at sixteen ready sockets and at
+        # two, and most tests have one. And with no closed connection's memory
+        # used again, so that whatever still points into it is found.
         include:
           - transport: epoll
             every_turn: '1'
     env:
       MORO_ENGINE_TEST_BATCH_ALL: ${{ matrix.every_turn }}
+      MORO_ENGINE_TEST_SHARE_ALL: ${{ matrix.every_turn }}
+      MORO_ENGINE_TEST_NO_REBIND: ${{ matrix.every_turn }}
       # detect_leaks=0: Node itself reports benign leaks at exit that would
       # drown real findings; ASan's memory-error detection is unaffected.
       ASAN_OPTIONS: abort_on_error=1:halt_on_error=1:detect_leaks=0

@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
+#include <initializer_list>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -1345,6 +1347,156 @@ static void testShortFrames() {
   std::printf("ok  short frames in one step end as they do byte by byte (%zu good ones)\n", whole);
 }
 
+// wholeMessages() takes a read that is whole short messages and nothing else.
+// Whatever it is given, it says what consume() says of the same bytes, or
+// nothing, and has then changed neither them nor the parser.
+// Whether bytes that come in while a callback runs can be consumed there and
+// then (ready), or belong behind something that is still to come.
+static void testReady() {
+  const auto run = [](std::initializer_list<std::string> reads, std::vector<bool>& seen) {
+    WsParser p;
+    CHECK(p.ready());
+    for (std::string bytes : reads) {
+      const bool ok = p.consume(
+          reinterpret_cast<uint8_t*>(bytes.data()), bytes.size(),
+          [&](std::string_view, bool, bool) { seen.push_back(p.ready()); },
+          [&](WsOpcode, std::string_view) { seen.push_back(p.ready()); });
+      CHECK(ok);
+      CHECK(p.ready());  // (whatever is in progress: nothing is ahead of the next read)
+    }
+  };
+  const std::string s = clientFrame(WsOpcode::Text, "short"), l = clientFrame(WsOpcode::Binary, std::string(70000, 'x'));
+  std::vector<bool> seen;
+  run({s}, seen);
+  CHECK(seen == std::vector<bool>({true}));
+  seen.clear();
+  run({s + s + l + s}, seen);
+  CHECK(seen == std::vector<bool>({false, false, false, true}));
+  seen.clear();
+  run({s + l + l}, seen);
+  CHECK(seen == std::vector<bool>({false, false, true}));
+  // The start of another frame behind it.
+  seen.clear();
+  run({s + s.substr(0, 1), s.substr(1)}, seen);
+  CHECK(seen == std::vector<bool>({false, true}));
+  // Out of the parser's own memory: over several reads, or in fragments.
+  seen.clear();
+  run({l.substr(0, 100), l.substr(100)}, seen);
+  CHECK(seen == std::vector<bool>({false}));
+  seen.clear();
+  run({clientFrame(WsOpcode::Text, "a", /*fin=*/false) + clientFrame(WsOpcode::Ping, "p"),
+       clientFrame(WsOpcode::Continuation, "b"), s}, seen);
+  CHECK(seen == std::vector<bool>({false, false, true}));
+  // Consumed inside a callback, which may go on like that.
+  {
+    WsParser p;
+    std::string text;
+    int depth = 0;
+    const std::function<void(std::string)> feed = [&](std::string bytes) {
+      depth++;
+      CHECK(p.consume(reinterpret_cast<uint8_t*>(bytes.data()), bytes.size(),
+                      [&](std::string_view m, bool, bool) {
+                        text += std::string(m.substr(0, 1)) + (p.ready() ? "+" : "-");
+                        if (p.ready() && depth < 4) feed(clientFrame(WsOpcode::Text, std::string(depth * 300, char('a' + depth))));
+                      },
+                      [](WsOpcode, std::string_view) {}));
+      depth--;
+    };
+    feed(clientFrame(WsOpcode::Text, "1") + clientFrame(WsOpcode::Text, "a"));
+    CHECK(text == "1-a+b+c+d+");
+    CHECK(p.ready());
+    p.handing(true);
+    CHECK(!p.ready());
+    p.handing(false);
+    CHECK(p.ready());
+  }
+  std::printf("ok  bytes that come in while a callback runs\n");
+}
+
+static void testWholeMessages() {
+  struct Message {
+    std::string payload;
+    bool isBinary;
+  };
+  uint32_t seed = 1;
+  const auto random = [&](uint32_t n) { return (seed = seed * 1664525u + 1013904223u) % 65536u * n / 65536u; };
+  const auto fragment = [&]() -> std::string {
+    const size_t sizes[] = {0, 1, 5, 7, 8, 9, 60, 124, 125, 126, 127, 300, 4095, 4096, 4097, 9000};
+    std::string text;
+    const size_t n = sizes[random(16)];
+    while (text.size() < n) text += char('a' + text.size() % 26);
+    if (random(6) == 0) text += "\xC3\xA9";
+    const uint32_t what = random(26);
+    if (what == 0) return clientFrame(WsOpcode::Ping, "ping");
+    if (what == 1) return clientFrame(WsOpcode::Close, std::string("\x03\xE8", 2));
+    if (what == 2) return clientFrame(WsOpcode::Text, text, /*fin=*/false) + clientFrame(WsOpcode::Continuation, "end");
+    if (what == 3) return clientFrame(WsOpcode::Text, text + "\xFF");      // not UTF-8
+    if (what == 4) return clientFrame(WsOpcode::Text, text + "\xE2\x9C");  // cut in the middle of a character
+    if (what == 5) {
+      std::string f = clientFrame(WsOpcode::Text, text);
+      f[0] = char(f[0] | 0x40);  // RSV1
+      return f;
+    }
+    if (what == 6) {
+      std::string f;
+      encodeFrame(f, WsOpcode::Text, "not masked");
+      return f;
+    }
+    if (what == 7) {  // a length that is not the shortest there is
+      std::string f("\x81\xFE\x00\x05", 4);
+      f.append(reinterpret_cast<const char*>(kKey), 4);
+      for (int i = 0; i < 5; i++) f += char('x' ^ kKey[i & 3]);
+      return f;
+    }
+    if (what == 8) return clientFrame(WsOpcode::Text, text).substr(0, 1 + random(8));  // the start of one
+    return clientFrame(random(3) == 0 ? WsOpcode::Binary : WsOpcode::Text, random(3) == 0 && what > 20 ? "\xFF\xFE" : text);
+  };
+  WsParser::Limits usual, small, deflate;
+  small.maxMessageSize = 200;
+  deflate.pmdNegotiated = true;
+  const WsParser::Limits all[] = {usual, small, deflate};
+  size_t taken = 0, left = 0;
+  for (int round = 0; round < 60000; round++) {
+    const WsParser::Limits& limits = all[random(3)];
+    std::string bytes;
+    for (uint32_t n = random(5); bytes.empty() || n > 0; n -= n > 0) bytes += fragment();
+    // Now and then behind the start of a message, or of a frame.
+    std::string ahead;
+    if (random(8) == 0) ahead = clientFrame(WsOpcode::Text, "begun", /*fin=*/false);
+    else if (random(8) == 0) ahead = clientFrame(WsOpcode::Text, "in two reads").substr(0, 1 + random(17));
+    WsParser p(limits), q(limits);
+    Events got, want;
+    CHECK(feed(p, ahead, got, ahead.size() + 1) && feed(q, ahead, want, ahead.size() + 1));
+    std::string wire = bytes;
+    std::vector<Message> messages;
+    const uint32_t room = random(4) == 0 ? 2 : 64;
+    const uint32_t count =
+        p.wholeMessages(reinterpret_cast<uint8_t*>(wire.data()), wire.size(), 4096, room,
+                        [&](const char* d, size_t n, bool isBinary) { messages.push_back({std::string(d, n), isBinary}); });
+    const bool ok = feed(q, bytes, want, bytes.size());
+    if (count == 0) {
+      left++;
+      CHECK(wire == bytes);
+      CHECK(feed(p, wire, got, wire.size()) == ok && (ok || p.failCode() == q.failCode()));
+      CHECK(got.items.size() == want.items.size());
+      continue;
+    }
+    taken++;
+    CHECK(ok && count == messages.size() && count == want.items.size() - got.items.size() && count <= room);
+    for (size_t i = 0; i < messages.size(); i++) {
+      const Events::Item& w = want.items[got.items.size() + i];
+      CHECK(!w.isControl && !w.compressed && w.payload == messages[i].payload && w.isBinary == messages[i].isBinary);
+      CHECK(messages[i].payload.size() <= 4096 && messages[i].payload.size() <= limits.maxMessageSize);
+    }
+    CHECK(!p.moreInRead());
+    // ... and the parser goes on from there.
+    Events more;
+    CHECK(feed(p, clientFrame(WsOpcode::Text, "next"), more, 3) && more.items.size() == 1 && more.items[0].payload == "next");
+  }
+  CHECK(taken > 5000 && left > 5000);
+  std::printf("ok  whole messages in one look (%zu reads taken, %zu left as they were)\n", taken, left);
+}
+
 int main() {
   testSha1();
   testBase64();
@@ -1367,6 +1519,8 @@ int main() {
   testDeclaredLengthReserve();
   testBufferHandOver();
   testShortFrames();
+  testWholeMessages();
+  testReady();
   std::printf("\nall websocket unit tests passed (%d checks)\n", gChecks);
   return 0;
 }

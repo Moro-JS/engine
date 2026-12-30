@@ -15,6 +15,7 @@
 #include <ctime>
 #include <functional>
 #include <memory>
+#include <optional>
 
 #include "flat_map.h"
 #include "handoff.h"
@@ -35,6 +36,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/ioctl.h>
+#include <sys/syscall.h>
 #include <linux/sockios.h>
 #ifndef SO_INCOMING_CPU
 #define SO_INCOMING_CPU 49  // kernel 3.19+; older libc headers lack the name
@@ -236,12 +238,38 @@ inline FlatReqMap& globalWebSockets() { return threadState().webSockets; }
 enum class TransportKind : uint8_t { Uv, Uring, Epoll };
 
 #if defined(__linux__)
+// recv() and send() on a socket that never blocks, without the C library's
+// part in them: both are places where a thread can be cancelled, and glibc and
+// musl prepare for that and look for it around every call - two atomic
+// operations up to glibc 2.40, three functions deep after that, more
+// instructions than a WebSocket message takes to parse. Nobody cancels a
+// thread of Node's. (The same system calls, and errno as usual. With a
+// sanitizer it is the library's functions, which it watches.)
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) && defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer)
+#define MORO_SOCKET_CALLS_WATCHED 1
+#endif
+#elif defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define MORO_SOCKET_CALLS_WATCHED 1
+#endif
+#if defined(MORO_SOCKET_CALLS_WATCHED)
+inline ssize_t socketRecv(int fd, void* p, size_t n, int flags) { return ::recv(fd, p, n, flags); }
+inline ssize_t socketSend(int fd, const void* p, size_t n, int flags) { return ::send(fd, p, n, flags); }
+#else
+inline ssize_t socketRecv(int fd, void* p, size_t n, int flags) {
+  return ::syscall(SYS_recvfrom, fd, p, n, flags, nullptr, nullptr);
+}
+inline ssize_t socketSend(int fd, const void* p, size_t n, int flags) {
+  return ::syscall(SYS_sendto, fd, p, n, flags, nullptr, 0);
+}
+#endif
+
 // Per-connection state of the epoll transport (Server::EpollLoop): a plain
 // non-blocking socket watched by a libuv poll handle, no libuv stream.
 struct EpollConn {
-  uv_poll_t poll;       // libuv's watcher on fd; closed before fd is
+  uv_poll_t poll;       // libuv's watcher on fd; stopped before fd is closed, and kept for the next connection (EpollLoop, "Closed connections")
   int fd;               // the accepted socket (owned)
-  uint8_t state;        // 0 idle, 1 open, 2 closing/closed (events ignored, free pending/done)
+  uint8_t state;        // 0 idle, 1 open, 2 closing/closed (events ignored, free pending/done), 3 nothing but its memory is left (EpollLoop::limbo)
   bool wantOut;         // writable interest armed: a queued write hit EAGAIN
   bool eofSeen;         // EOF/error already routed once
   bool inFlush;         // epollFlush is on the stack (re-entrant queueWrite just enqueues)
@@ -259,6 +287,7 @@ struct EpollConn {
   uint32_t reads;       // recv() calls that returned data; peerCpu is re-read every 1024
   int writeError;       // a hard send() error (negative errno) epollFlush met; epollCompleteWrites tears the connection down for it (clean stack)
   uint32_t heldAt;      // where the write held for it is while a batch is served (EpollLoop, "Batches"); 0: none is
+  bool moving;          // closed here because another thread gets the descriptor (Server::epollHandOff)
 };
 #endif
 
@@ -634,6 +663,18 @@ struct ServerCallbacks {
   // that came with the upgrade request are fed from inside the request's
   // dispatch.
   void (*onWsRead)(void* user, Connection* c, char* data, size_t len) = nullptr;
+  // Shared calls (EpollLoop, "Shared calls"): one call into JavaScript for
+  // what several sockets have brought. All three or none.
+  //  - Whether JavaScript can be called now, and that way.
+  //  - Where JS finds the path of a request: an index, or kShareNoPath.
+  //  - The call. JS does what `kind` says there is to do (Server::kShare...,
+  //    and setShareInfo), then asks for more itself (Server::nextShared) until
+  //    there is none.
+  bool (*mayShare)(void* user) = nullptr;
+  uint32_t (*sharePath)(void* user, const std::string& path) = nullptr;
+  void (*onShared)(void* user, uint32_t kind) = nullptr;
+  // Whether JavaScript is on the stack of this thread.
+  bool (*insideJs)(void* user) = nullptr;
 };
 
 class Server {
@@ -797,13 +838,16 @@ class Server {
   }
   // And the batches its turns were served in (EpollLoop, "Batches"): how
   // many, the writes held in them, and the times those went before the batch
-  // was done because their time was up.
+  // was done because their time was up. And its shared calls (EpollLoop,
+  // "Shared calls").
   struct TurnStats {
     uint64_t cut = 0;
     size_t waiting = 0;
     uint64_t batches = 0;
     uint64_t held = 0;
     uint64_t early = 0;
+    uint64_t shared = 0;         // shared calls into JS
+    uint64_t sharedSockets = 0;  // ... and the sockets served in them
   };
   static TurnStats turnStats() {
     TurnStats t;
@@ -814,6 +858,8 @@ class Server {
       t.batches = ep->batchCount;
       t.held = ep->batchHeld;
       t.early = ep->batchEarly;
+      t.shared = ep->sharedCalls;
+      t.sharedSockets = ep->sharedServed;
     }
 #endif
     return t;
@@ -827,8 +873,12 @@ class Server {
   // The control cell JS polls between slots: the index of the slot that is
   // active within the current batch call, or the batch's count once every
   // slot has been answered. Owned by the binding (an ArrayBuffer's storage),
-  // stable for the server's lifetime.
-  void setBatchControl(uint32_t* cell) { batchControl_ = cell; }
+  // stable for the server's lifetime. So are the slots, three words each, in
+  // which it describes the requests of a call.
+  void setBatchControl(uint32_t* cell, uint32_t* slots) {
+    batchControl_ = cell;
+    batchSlots_ = slots;
+  }
 
   // JS has returned from its batch loop. The binding calls this before the
   // Node callback scope of the call closes, because closing it runs the
@@ -840,6 +890,52 @@ class Server {
     batchLoopConn_ = nullptr;
     h2LoopOpen_ = false;
   }
+
+  // ---- Shared calls (EpollLoop, "Shared calls"): what the binding uses ----
+  //
+  // What there is to do for JS: nothing more; a request, which is active, its
+  // id, method and path index in the first three words of the info; the
+  // message of a WebSocket, or several, its id in the first (sharedPieces()
+  // has the messages).
+  enum : uint32_t { kShareNone = 0, kShareRequest = 1, kShareMessage = 2, kShareMessages = 3 };
+  static constexpr uint32_t kShareNoPath = 0xFFFFFFFFu;
+  // A message, in the buffer it was read into: good until JS runs.
+  struct SharedPiece {
+    const char* data;
+    uint32_t len;
+    bool isBinary;
+  };
+  // The info is the binding's storage, good for the server's lifetime. Given
+  // once, with callbacks that have the three functions; without it no call of
+  // this server is a shared one.
+  void setShareInfo(uint32_t* info) {
+    shareInfo_ = info;
+    sharing_ = info != nullptr;
+  }
+  const uint32_t* shareInfo() const { return shareInfo_; }
+  // No call of this server is a shared one from here on.
+  void stopSharing() { sharing_ = false; }
+#if defined(__linux__)
+  // From JS inside a shared call: what it was given last is done, and so is
+  // all that this has queued. What is next? (kShare...)
+  static uint32_t nextShared();
+  // From JS inside a shared call, when the handlers of a WebSocket's messages
+  // have returned: what they answered goes out, ahead of what they have
+  // queued.
+  static void sentShared();
+  static const SharedPiece* sharedPieces(uint32_t& count);
+  // The connections this thread keeps for the next ones (EpollLoop, "Closed
+  // connections") are given back.
+  static void dropSpareConnections();
+#else
+  static void dropSpareConnections() {}
+  static uint32_t nextShared() { return kShareNone; }
+  static void sentShared() {}
+  static const SharedPiece* sharedPieces(uint32_t& count) {
+    count = 0;
+    return nullptr;
+  }
+#endif
 
   // A body buffer nothing refers to any more, handed back for reuse (the
   // binding, when a lent body is released; see recycleBodyBuffer).
@@ -1820,7 +1916,10 @@ class Server {
     writeOut(c, std::move(resp), /*terminal=*/false);
 
     const uint32_t wsId = c->wsId;
-    if (cb_.onWsOpen) cb_.onWsOpen(cb_.user, c, c->rq->path);
+    if (cb_.onWsOpen) {
+      const Calling js(this);
+      cb_.onWsOpen(cb_.user, c, c->rq->path);
+    }
     // Frames the client sent before the 101 went out must reach the WebSocket
     // parser (copied out first: feedWebSocket may tear the connection down on a
     // protocol error, after which c and its parser must not be touched; the
@@ -1945,7 +2044,10 @@ class Server {
     if (!c || !c->isWebSocket || c->wsClosing) return;
     c->wsClosing = true;
     // Notify JS exactly once. The wsClosing guard above + the check in feedWebSocket/onRead means no client-side or EOF path re-fires it, so server-initiated closes (disconnect/kick) no longer leak the JS wrapper.
-    if (cb_.onWsClose) cb_.onWsClose(cb_.user, c, code);
+    if (cb_.onWsClose) {
+      const Calling js(this);
+      cb_.onWsClose(cb_.user, c, code);
+    }
     std::string payload;
     closeFramePayload(payload, code, std::string_view(reason, rlen));
     std::string out;
@@ -3024,6 +3126,28 @@ class Server {
     c->corked = was;
   }
 
+  // A handler turns the event loop, and what it is waiting in may be a batch:
+  // the slots and the cell that JavaScript goes on with afterwards are as they
+  // were, whatever batches there have been in between.
+  struct OuterBatch {
+    explicit OuterBatch(Server* server) : s(server), open(server->h2LoopOpen_) {
+      if (s->batchControl_ == nullptr) return;
+      cell = *s->batchControl_;
+      std::memcpy(slots, s->batchSlots_, sizeof slots);
+    }
+    ~OuterBatch() {
+      s->h2LoopOpen_ = open;
+      if (s->batchControl_ == nullptr) return;
+      *s->batchControl_ = cell;
+      std::memcpy(s->batchSlots_, slots, sizeof slots);
+    }
+    OuterBatch(const OuterBatch&) = delete;
+    OuterBatch& operator=(const OuterBatch&) = delete;
+    Server* const s;
+    const bool open;
+    uint32_t cell = 0;
+    uint32_t slots[3 * kMaxStaged] = {};
+  };
   // Batched variant of the sequential loop below (batchOn_): every complete
   // pipelined request already buffered is parsed into a staged slot FIRST
   // (bounded by kMaxStaged; a Connection: close or Upgrade request ends the
@@ -3045,6 +3169,8 @@ class Server {
       dispatchBatchSequential(c, st);
       return;
     }
+    std::optional<OuterBatch> outerBatch;
+    if (calls_ != 0) [[unlikely]] outerBatch.emplace(this);
     c->corked = true;
     c->batchClose = false;
     if (c->aheadComplete) {  // a parsed-ahead request: stage it first (FIFO order is kept)
@@ -3097,7 +3223,10 @@ class Server {
           c->undelivered = false;
           Connection* const outer = batchLoopConn_;
           batchLoopConn_ = c;
-          cb_.onRequestBatch(cb_.user, c, 1 + c->stagedCount);
+          {
+            const Calling js(this);
+            cb_.onRequestBatch(cb_.user, c, 1 + c->stagedCount);
+          }
           batchLoopConn_ = outer;
           // A slot activated after JS left its loop has reached no handler:
           // give it (and whatever is staged behind it) a call of its own.
@@ -3136,6 +3265,119 @@ class Server {
     if (!c->closing) flushTail(c);
     if (c->batchClose && !c->closing) closeOnceFlushed(c);
   }
+
+#if defined(__linux__)
+  // ---- Shared calls (EpollLoop) ----
+  //
+  // The service of a socket in two halves, before and after JavaScript has had
+  // what it brought. Each does what the functions named do on their way to the
+  // call and back, for the reads a shared call takes; nothing here calls
+  // JavaScript, except where it says so.
+
+  // What a read of HTTP/1 is: a request for JavaScript, which is active; one
+  // that the engine has answered from its routes, or a part of one, with
+  // nothing left to do; or something else.
+  enum class SharedRead : uint8_t { Request, Done, Left };
+  // A read of `n` bytes, in readBuf_, from a connection that speaks HTTP/1:
+  // onTransportData(), dispatchHttp1() and dispatchBatch() up to the call.
+  // Left, when it is not one request and nothing else: the connection is then
+  // as dispatchBatch(c, st) has to find it.
+  MORO_ALWAYS_INLINE SharedRead shareRequest(Connection* c, size_t n, ParseStatus& st) {
+    if (c->freshKiB != 0) [[unlikely]] freshTaken(c, n);
+    if (!restQueue_.empty()) drainRest();
+    wake(c);
+    reading_ = c;
+    c->idleTicks = 0;
+    c->stallTicks = 0;
+    handMark(c);
+    c->proto = 1;
+    HttpParser& p = c->rq->parser;
+    st = p.parse(readBuf_.get(), n);
+    if (st == ParseStatus::NeedMore && !p.expectContinue()) {
+      // The rest comes with a later read.
+      reading_ = nullptr;
+      if (!rest(c)) settleHeld(c);
+      return SharedRead::Done;
+    }
+    if (st != ParseStatus::Complete || !p.leftover().empty()) return SharedRead::Left;
+    if (p.light()) {
+      // One of the engine's routes, as of its request line; its headers were
+      // not kept. Answered here when that was in this read (as fastLane()
+      // does it); any other is dispatchBatch()'s to match again, or to refuse.
+      if (!p.lightFresh() || !hasEngineRoutes() || !p.keepAlive || p.minorVersion < 1 || p.method == Method::HEAD ||
+          !plainFrameable(c)) {
+        return SharedRead::Left;
+      }
+      c->rq->method = p.method;
+      answerPlain(c);
+      p.reset();
+      reading_ = nullptr;
+      if (!rest(c)) settleHeld(c);
+      return SharedRead::Done;
+    }
+    // (Routes that are not what they were at its request line: looked up again.)
+    if (hasEngineRoutes() && c->rq->routeMissGen != routeGen_) return SharedRead::Left;
+    if (p.hasUpgrade() || p.expectContinue()) return SharedRead::Left;
+    c->corked = true;
+    c->batchClose = false;
+    if (batchOn_) {
+      (void)stageRequest(c);
+      activateStaged(c);
+      c->batchPos = 0;
+      if (batchControl_) *batchControl_ = 0;
+      c->undelivered = false;
+      batchLoopConn_ = c;
+    } else {
+      snapshotRequest(c);
+    }
+    shareInfo_[0] = c->reqId;
+    shareInfo_[1] = static_cast<uint32_t>(c->rq->method);
+    shareInfo_[2] = cb_.sharePath(cb_.user, c->rq->path);
+    return SharedRead::Request;
+  }
+  // The rest of the same three functions.
+  void sharedRequestDone(Connection* c) {
+    if (batchLoopConn_ == c) batchLoopConn_ = nullptr;
+    if (!c->closing && !c->isWebSocket && !c->batchClose && !c->active && !c->outHeld) (void)holdForOutput(c);
+    c->corked = false;
+    if (!c->closing) flushTail(c);
+    if (c->batchClose && !c->closing) closeOnceFlushed(c);
+    reading_ = nullptr;
+    if (!rest(c)) settleHeld(c);
+  }
+
+  // A read of `n` bytes from a WebSocket, whole messages all of it:
+  // onTransportData() and feedWebSocketFrames() up to where they are handed
+  // over. (wsHanding_, which tells a TLS connection what may share a record,
+  // is left alone: these are in the clear.)
+  void shareMessages(Connection* c, size_t n) {
+    if (c->freshKiB != 0) [[unlikely]] freshTaken(c, n);
+    if (!restQueue_.empty()) drainRest();
+    wake(c);
+    reading_ = c;
+    c->idleTicks = 0;
+    c->stallTicks = 0;
+    handMark(c);
+    c->corked = true;
+    c->batchClose = false;
+    shareInfo_[0] = c->wsId;
+  }
+  // The rest of the two. (A Close behind the messages has been told to JS by
+  // whoever sent it: the end of the connection here calls nobody.)
+  void sharedMessagesDone(Connection* c) {
+    c->wsParser->handing(false);
+    c->corked = false;
+    if (!c->closing) {
+      flushTail(c);
+      if (c->batchClose && !c->closing) {
+        if (c->pendingWrites == 0) closeAfterResponse(c);
+        else c->closeAfterFlush = true;
+      }
+    }
+    reading_ = nullptr;
+    charge(c);  // (settleHeld(), while the thread is within its budget)
+  }
+#endif
 
   // Parse the next request: the bytes buffered while a response was in
   // flight (swapped into a local, as the sequential loop does, so a huge
@@ -3504,6 +3746,14 @@ class Server {
   // input kept.
   void h2Feed(Connection* c, const char* data, size_t len) {
     if (c->closing) return;
+    if (c->h2->feeding()) [[unlikely]] {
+      // A handler of this connection turns the loop, called from inside feed()
+      // below: the session keeps the bytes until it is through with that read.
+      // (No more of them than a connection may have waiting: see below.)
+      if (c->h2->inputHeld() + len > maxPending_ + c->h2->settings().connectionWindow) doClose(c);
+      else c->h2->feed(data, len, uv_now(loop_));
+      return;
+    }
     if (c->pendingWrites > 0 && (c->outHeld || holdForOutput(c))) {
       // Kept, not acted on. A client that keeps to flow control can have at
       // most one connection window of DATA on its way, on top of the
@@ -3686,8 +3936,13 @@ class Server {
       h2Throttle(c);
       return;
     }
-    if (!batchOn_) {
-      if (cb_.onRequest) cb_.onRequest(cb_.user, sc);
+    // (JavaScript on the stack: a handler turns the loop. h2Batch_ is the batch
+    // it is in, maybe, so what comes in meanwhile is handed over one by one.)
+    if (!batchOn_ || calls_ != 0) {
+      if (cb_.onRequest) {
+        const Calling js(this);
+        cb_.onRequest(cb_.user, sc);
+      }
       h2Throttle(c);
       return;
     }
@@ -3706,6 +3961,7 @@ class Server {
   // has to wait - streams are independent - so the rest is simply delivered
   // in another call.
   void h2DispatchBatch(Connection* c) {
+    if (h2InBatchCall_) return;  // a handler of the batch turns the loop: it is not this read's
     size_t pos = 0;
     h2BatchParent_ = c;
     while (pos < h2Batch_.size() && !c->closing) {
@@ -3719,16 +3975,29 @@ class Server {
       if (batchControl_) *batchControl_ = 0;
       h2InBatchCall_ = true;
       h2LoopOpen_ = true;
-      cb_.onRequestBatch(cb_.user, h2Batch_[pos], count);
+      inside_ = false;
+      {
+        const Calling js(this);
+        cb_.onRequestBatch(cb_.user, h2Batch_[pos], count);
+      }
       h2InBatchCall_ = false;
       h2LoopOpen_ = false;
       // Where JS stopped: the slot whose handler did not finish, or the count.
       const uint32_t at = batchControl_ ? *batchControl_ : count;
       pos += at >= count ? count : at + 1;
+      if (inside_ && pos < h2Batch_.size()) [[unlikely]] h2DropOver(pos);
     }
     h2Batch_.clear();
     h2BatchBase_ = 0;
     h2BatchParent_ = nullptr;
+  }
+  // What a batch call has left for the next one, without the requests that are
+  // over by now: a handler has turned the loop, and their client has taken them
+  // back meanwhile. (Their objects may be other requests already.)
+  MORO_NOINLINE void h2DropOver(size_t from) {
+    const auto over = [this](const Connection* sc) { return sc->h2Gen != h2BatchGen_; };
+    h2Batch_.erase(std::remove_if(h2Batch_.begin() + static_cast<std::ptrdiff_t>(from), h2Batch_.end(), over),
+                   h2Batch_.end());
   }
 
   // The handler's last word on `sc` is about to be sent: its stream is no
@@ -3787,6 +4056,7 @@ class Server {
   }
 
   void h2Reap() {
+    if (calls_ != 0) return;  // one of them may be what a call on the stack is about
     for (Connection* sc : h2Dead_) delete sc;
     h2Dead_.clear();
   }
@@ -4540,7 +4810,10 @@ class Server {
       Connection* sc = lookup(readable_[i]);
       if (sc == nullptr || !sc->readableDue) continue;
       sc->readableDue = false;
-      if (cb_.onReadable) cb_.onReadable(cb_.user, sc->reqId);
+      if (cb_.onReadable) {
+        const Calling js(this);
+        cb_.onReadable(cb_.user, sc->reqId);
+      }
     }
     readable_.clear();
   }
@@ -4784,8 +5057,11 @@ class Server {
     h3Session(front)->hold(st, sc);
     if (st.call) [[unlikely]] isCall(sc, st);
     if (hasEngineRoutes() && tryStaticRoute(sc)) return;
-    if (!batchOn_) {
-      if (cb_.onRequest) cb_.onRequest(cb_.user, sc);
+    if (!batchOn_ || calls_ != 0) {  // (see h2OnRequest)
+      if (cb_.onRequest) {
+        const Calling js(this);
+        cb_.onRequest(cb_.user, sc);
+      }
       return;
     }
     h2Batch_.push_back(sc);
@@ -5214,9 +5490,12 @@ class Server {
   // the stack reads its request state: the end of a read, and the sweep.
   // True when this call left it at rest (it then holds nothing, and has
   // nothing counted).
+  // (JavaScript on the stack: a handler turns the loop, and what is further up
+  // may be this connection's - it had answered, and the next request has come.
+  // The state is given back by the next read or the sweep.)
   MORO_ALWAYS_INLINE bool rest(Connection* c) {
     ReqState* rq = c->rq;
-    if (rq == nullptr) return false;
+    if (rq == nullptr || calls_ != 0) return false;
     // Quiet, and nothing counted for it in the buffer budget: one test more
     // would be two instructions on every request, so "counted" rides on the
     // word that says nothing is staged, and a connection that has a count
@@ -5321,6 +5600,7 @@ class Server {
   // each holds a state whose path, query and field storage the last stream
   // it carried may have grown.
   void h2TrimFree() {
+    if (calls_ != 0) return;  // (see h2Reap)
     size_t kept = 0;
     for (Connection* sc : h2Free_) {
       if (sc->rq != nullptr && sc->rq->retained() > kRqKeepBytes) delete sc;
@@ -6026,7 +6306,9 @@ class Server {
         s->readBufSize_ = suggested;
       }
     }
-    buf->base = s->readBuf_.get();
+    // (A handler turns the loop: the read that it was called from is not
+    // through with the buffer. This one gets its own, and onRead frees it.)
+    buf->base = s->calls_ != 0 ? new char[s->readBufSize_] : s->readBuf_.get();
     buf->len = static_cast<unsigned>(s->readBufSize_);
 #endif
   }
@@ -6048,6 +6330,10 @@ class Server {
   static void onRead(uv_stream_t* handle, ssize_t nread, const uv_buf_t* buf) {
     Connection* c = static_cast<Connection*>(handle->data);
     Server* s = c->server;
+#if !defined(_WIN32)
+    const std::unique_ptr<char[]> own(s->calls_ != 0 ? buf->base : nullptr);  // (onAlloc)
+    if (own != nullptr) [[unlikely]] s->inside_ = true;
+#endif
     if (nread < 0) {
 #if !defined(_WIN32)
       if (nread == UV_ENOBUFS) return;  // the read onAlloc declined: nothing was read, nothing is wrong
@@ -6234,7 +6520,10 @@ class Server {
   void wsGone(Connection* c) {
     if (!c->wsClosing) {
       c->wsClosing = true;
-      if (cb_.onWsClose) cb_.onWsClose(cb_.user, c, 1006);
+      if (cb_.onWsClose) {
+        const Calling js(this);
+        cb_.onWsClose(cb_.user, c, 1006);
+      }
     }
     globalWebSockets().erase(c->wsId);
   }
@@ -6404,13 +6693,35 @@ class Server {
   // again until the next uv_read/TLS record, after consume() returns.
   void feedWebSocket(Connection* c, char* data, size_t len) {
     if (c->wsClosing || !c->wsParser) return;
+    if (calls_ != 0 && !c->wsParser->ready()) [[unlikely]] return wsKeep(c, data, len);
     // The binding, when it asks for it, wraps the whole read in the scopes
     // a JS call needs and calls feedWebSocketFrames from inside.
     if (cb_.onWsRead) {
-      cb_.onWsRead(cb_.user, c, data, len);
+      {
+        const Calling js(this);
+        cb_.onWsRead(cb_.user, c, data, len);
+      }
+      if (!c->rq->pending.empty()) [[unlikely]] wsTakeKept(c);
       return;
     }
     feedWebSocketFrames(c, data, len);
+  }
+  // A message handler turns the event loop, and its own client has sent more
+  // meanwhile, behind frames of the read that it was called from. Kept for when
+  // those have been delivered. (As much as a connection may have waiting, and
+  // one message: a client that sends more than that is cut off.)
+  MORO_NOINLINE void wsKeep(Connection* c, const char* data, size_t len) {
+    if (c->rq->pending.size() + len > maxPending_ + limits_.wsMaxMessageSize) return doClose(c);
+    c->rq->pending.append(data, len);
+  }
+  MORO_NOINLINE void wsTakeKept(Connection* c) {
+    while (!c->closing && !c->wsClosing && !c->rq->pending.empty()) {
+      std::string more;
+      more.swap(c->rq->pending);
+      const Calling js(this);
+      cb_.onWsRead(cb_.user, c, more.data(), more.size());
+    }
+    c->rq->pending.clear();
   }
 
   // The frames of one read, each delivered through the callbacks. Called
@@ -6458,10 +6769,14 @@ class Server {
     const auto handOver = [&] {
       if (kept == 0) return;
       const Connection* const outer = wsHanding_;  // a handler may bring about the read of another socket
-      if (kept > 1) wsHanding_ = c;
+      if (kept > 1) {
+        wsHanding_ = c;
+        c->wsParser->handing(true);
+      }
       kept = 0;
       cb_.onWsFlush(cb_.user, c);
       wsHanding_ = outer;
+      c->wsParser->handing(false);
     };
     const auto deliver = [&](const char* message, size_t n, bool isBinary) {
       const bool keep = cb_.onWsFlush != nullptr && n <= kWsKeepBytes && (kept != 0 || c->wsParser->moreInRead());
@@ -6639,6 +6954,26 @@ class Server {
   }
 
   void surfaceRequest(Connection* c) {
+    snapshotRequest(c);
+
+    // Static route: answered right here with the SAME respond() the binding
+    // calls, so framing, HEAD handling, corking and keep-alive are identical -
+    // the only thing skipped is the trip through JS.
+    // Not looked up again when the route hook found no engine route at the
+    // request line and the tables have not changed since.
+    if (hasEngineRoutes() && c->rq->routeMissGen != routeGen_ && tryStaticRoute(c)) return;
+    // The engine's own upgrade (wsAutoUpgrade): a valid WebSocket handshake
+    // is answered here and onWsOpen fired; the request never reaches JS. So
+    // is one whose only fault is its protocol version (426). Any other
+    // request with an Upgrade header is surfaced as usual.
+    if (wsAutoUpgrade_ && c->rq->parser.hasUpgrade() && autoUpgrade(c)) return;
+    if (cb_.onRequest) {
+      const Calling js(this);
+      cb_.onRequest(cb_.user, c);
+    }
+  }
+  // The parser's complete request becomes the active one.
+  MORO_ALWAYS_INLINE void snapshotRequest(Connection* c) {
     // Snapshot the request so the reqId stays valid across async responses. Skip ids still bound to live requests: the uint32 counter wraps after 2^32 requests (~12h at 100k rps) and a collision with a still-open long-lived request (e.g. an SSE stream) would silently rebind it.
     c->reqId = nextReqId();
     c->rq->method = c->rq->parser.method;
@@ -6656,19 +6991,6 @@ class Server {
     c->active = true;
     c->requestTicks = 0;  // the request-receive budget is per request
     reqMap_->insert(c->reqId, c);
-
-    // Static route: answered right here with the SAME respond() the binding
-    // calls, so framing, HEAD handling, corking and keep-alive are identical -
-    // the only thing skipped is the trip through JS.
-    // Not looked up again when the route hook found no engine route at the
-    // request line and the tables have not changed since.
-    if (hasEngineRoutes() && c->rq->routeMissGen != routeGen_ && tryStaticRoute(c)) return;
-    // The engine's own upgrade (wsAutoUpgrade): a valid WebSocket handshake
-    // is answered here and onWsOpen fired; the request never reaches JS. So
-    // is one whose only fault is its protocol version (426). Any other
-    // request with an Upgrade header is surfaced as usual.
-    if (wsAutoUpgrade_ && c->rq->parser.hasUpgrade() && autoUpgrade(c)) return;
-    if (cb_.onRequest) cb_.onRequest(cb_.user, c);
   }
 
   bool tryStaticRoute(Connection* c) {
@@ -7121,6 +7443,7 @@ class Server {
       // A WebSocket torn down without an explicit wsClose (server shutdown, socket error) still owes JS exactly one onWsClose so wrappers/handlers don't leak. wsClosing guards against a double-fire.
       if (!c->wsClosing && cb_.onWsClose) {
         c->wsClosing = true;
+        const Calling js(this);
         cb_.onWsClose(cb_.user, c, 1006);  // abnormal closure (§7.1.5)
       }
       globalWebSockets().erase(c->wsId);
@@ -7145,9 +7468,61 @@ class Server {
     c->server->freeConnection(c);
   }
 
+  // ---- JavaScript on the stack ----
+  //
+  // Connections and the Server are freed from the event loop, where nothing of
+  // ours is on the stack. JavaScript can break that: an addon that makes an
+  // asynchronous call look synchronous turns the loop itself, from inside a
+  // handler, and with a client that hangs up meanwhile the loop comes to free
+  // the connection that the functions further up are in the middle of. So every
+  // call into JavaScript is counted, and what is to be freed while there is one
+  // waits until it has returned (freeConnection, checkFullyClosed).
+  struct Calling {
+    explicit Calling(Server* server) : s(server) { s->calls_++; }
+    ~Calling() {
+      if (--s->calls_ == 0 && s->late_) [[unlikely]] s->afterCalls();
+    }
+    Calling(const Calling&) = delete;
+    Calling& operator=(const Calling&) = delete;
+    Server* const s;
+  };
+  // They have returned, to functions that go on with what they had: it is
+  // freed from the loop again, which a handle that closes brings back to it.
+  // (Should that be turned by JavaScript as well, everything waits once more.)
+  MORO_NOINLINE void afterCalls() {
+    late_ = false;
+    uv_prepare_t* h = new uv_prepare_t;
+    uv_prepare_init(loop_, h);
+    h->data = this;
+    liveHandles_++;
+    uv_close(reinterpret_cast<uv_handle_t*>(h), [](uv_handle_t* handle) {
+      Server* s = static_cast<Server*>(handle->data);
+      delete reinterpret_cast<uv_prepare_t*>(handle);
+      std::vector<Connection*> list;
+      list.swap(s->lateConns_);
+      for (Connection* c : list) s->freeConnection(c);
+      s->liveHandles_--;
+      s->checkFullyClosed();  // may delete s
+    });
+  }
+
+ public:
+  // The environment goes away. If a call is on the stack, it is of those that
+  // never return (process.exit()).
+  void endCalls() {
+    calls_ = 0;
+    if (late_) afterCalls();
+  }
+
+ private:
   // The connection's transport resources are gone (uv close callback, or the
   // last io_uring CQE referencing it): free it and account the handle.
   void freeConnection(Connection* c) {
+    if (calls_ != 0) [[unlikely]] {
+      lateConns_.push_back(c);
+      late_ = true;
+      return;
+    }
 #if defined(__linux__)
     if (kind_ == TransportKind::Uring) {
       // Writes never issued (or cancelled before issue) are still queued.
@@ -7179,7 +7554,11 @@ class Server {
         }
       }
     }
-    delete c;
+#if defined(__linux__)
+    if (kind_ == TransportKind::Epoll) epoll_->recycle(c);
+    else
+#endif
+      delete c;
     // One fewer live transport handle; may complete a pending server shutdown.
     liveHandles_--;
 #if defined(__linux__)
@@ -7198,6 +7577,10 @@ class Server {
   // When a shutdown was requested AND every uv handle has been reaped, the Server is safe to delete. Frees the C++ object and notifies the binding (which then releases its per-server JS handles) - no leak across serve()/close() cycles.
   void checkFullyClosed() {
     if (!closeRequested_ || liveHandles_ > 0) return;
+    if (calls_ != 0) [[unlikely]] {
+      late_ = true;
+      return;
+    }
     void (*cb)(void*) = onClosed_;
     void* user = onClosedUser_;
     for (ReqState* rq : rqPool_) delete rq;
@@ -7242,6 +7625,7 @@ class Server {
   // nothing else pushes it while it waits.
   static void onSweep(uv_timer_t* timer) {
     Server* s = static_cast<Server*>(timer->data);
+    if (s->calls_ != 0) s->inside_ = true;
     const uint32_t idleLimit = static_cast<uint32_t>(
         (s->limits_.idleTimeoutMs + s->sweepMs_ - 1) / s->sweepMs_);
     const uint32_t reqLimit = static_cast<uint32_t>(
@@ -7534,7 +7918,7 @@ class Server {
     if (kind_ != TransportKind::Uv) {
       if (!heldFirst(c)) return UV_EAGAIN;
       const int fd = kind_ == TransportKind::Uring ? c->ring.fd : c->ep.fd;
-      ssize_t r = ::send(fd, p, n, MSG_DONTWAIT | MSG_NOSIGNAL);
+      const ssize_t r = socketSend(fd, p, n, MSG_DONTWAIT | MSG_NOSIGNAL);
       if (r >= 0) return static_cast<int>(r);
       if (errno == EAGAIN || errno == EWOULDBLOCK) return UV_EAGAIN;
       return -errno;
@@ -8184,9 +8568,9 @@ class Server {
   }
 
 #if defined(__linux__)
-  // The epoll transport: the watcher is closed, and the descriptor goes on
-  // from the watcher's close callback (as a closed connection's is closed
-  // from there, and for the same reason: libuv has let go of it by then).
+  // The epoll transport: the watcher is stopped, and the descriptor goes on at
+  // the end of the turn, where a closed connection's is closed (EpollLoop,
+  // "Closed connections").
   void epollHandOff(Connection* c, const std::shared_ptr<handoff::Member>& to) {
     handUnbook(c);
     // A receive buffer this thread had made smaller for its own crowd is
@@ -8198,29 +8582,28 @@ class Server {
     handGoing_.emplace(c, to);
     handOut_++;
     c->ep.state = 2;
+    c->ep.moving = true;
     epoll_->forget(c);
     uv_poll_stop(&c->ep.poll);
-    uv_close(reinterpret_cast<uv_handle_t*>(&c->ep.poll), onConnPollMoved);
+    epoll_->bury(c);
   }
-  static void onConnPollMoved(uv_handle_t* h) {
-    Connection* c = static_cast<Connection*>(h->data);
-    Server* s = c->server;
+  void epollMoved(Connection* c) {
     const int fd = c->ep.fd;
     c->ep.fd = -1;
     std::shared_ptr<handoff::Member> to;
-    auto it = s->handGoing_.find(c);
-    if (it != s->handGoing_.end()) {
+    auto it = handGoing_.find(c);
+    if (it != handGoing_.end()) {
       to = std::move(it->second);
-      s->handGoing_.erase(it);
+      handGoing_.erase(it);
     }
     if (!to || !handoff::post(*to, fd)) {
-      // The taker stopped taking while the watcher was closing. The
-      // connection stays here, unless this server is closing as well.
-      s->handOut_--;
-      if (s->closeRequested_) ::close(fd);
-      else s->epollAcceptFd(fd, 0);
+      // The taker has stopped taking since. The connection stays here,
+      // unless this server is closing as well.
+      handOut_--;
+      if (closeRequested_) ::close(fd);
+      else epollAcceptFd(fd, 0);
     }
-    s->freeConnection(c);  // may delete the Server (checkFullyClosed)
+    freeConnection(c);  // may delete the Server (checkFullyClosed)
   }
 #endif
 
@@ -9110,9 +9493,12 @@ class Server {
       readBuf_.reset(new char[kRecvPassBytes]);
       readBufSize_ = kRecvPassBytes;
     }
-    const ssize_t n = ::recv(c->ring.fd, readBuf_.get(), readBufSize_, MSG_DONTWAIT);
+    std::unique_ptr<char[]> own(calls_ != 0 ? new char[readBufSize_] : nullptr);  // (see epollReadInside)
+    if (own != nullptr) inside_ = true;
+    char* const into = own != nullptr ? own.get() : readBuf_.get();
+    const ssize_t n = ::recv(c->ring.fd, into, readBufSize_, MSG_DONTWAIT);
     if (n > 0) {
-      onTransportData(c, readBuf_.get(), static_cast<size_t>(n));
+      onTransportData(c, into, static_cast<size_t>(n));
       // A short read emptied the socket: the burst is over.
       if (static_cast<size_t>(n) < readBufSize_ && c->ring.state == 0) {
         uringUnpace(c);
@@ -9663,17 +10049,24 @@ class Server {
     // a socket still waiting for its service are OR-ed into its one entry.
     static constexpr size_t kPollBatch = 1024;  // libuv's epoll event buffer (uv__io_poll)
     uint32_t iteration = 1;  // the loop turn being served; advanced by settle()
-    void deferReady(Connection* c, int events) {
+    // False when it is one of those: `events` are not remembered.
+    bool deferReady(Connection* c, int events) {
       // The check is armed for every report, the set-aside ones included: the
       // turn then always ends in settle(), which advances `iteration`, so a
       // socket is never left waiting on a turn that does not end.
       armCheck();
-      if (c->ep.servedTurn == iteration) return;
+      if (c->ep.servedTurn == iteration) return false;
       c->ep.readyEvents |= events;
-      if (c->ep.readyQueued) return;
+      if (c->ep.readyQueued) return true;
       c->ep.readyQueued = true;
       ready.push_back(c);
-      if (ready.size() >= kPollBatch) serveSliced();
+      if (ready.size() >= kPollBatch) [[unlikely]] {
+        const unsigned n = turnedInside(pollAt, reinterpret_cast<uintptr_t>(__builtin_frame_address(0))) ? 2 : 1;
+        turns += n;
+        serveSliced();
+        turns -= n;
+      }
+      return true;
     }
     // The turn's events for a queued socket, taken as it is served: the entry
     // is spent and the socket is done for this turn.
@@ -9684,7 +10077,13 @@ class Server {
       c->ep.servedTurn = iteration;
       return events;
     }
-    static void onCheck(uv_check_t* h) { static_cast<EpollLoop*>(h->data)->settle(); }
+    static void onCheck(uv_check_t* h) {
+      EpollLoop* u = static_cast<EpollLoop*>(h->data);
+      const unsigned n = u->turnedInside(u->checkAt, reinterpret_cast<uintptr_t>(__builtin_frame_address(0))) ? 2 : 1;
+      u->turns += n;
+      u->settle();
+      u->turns -= n;
+    }
 
     // Service order. The poll phase only records which sockets are readable;
     // they are served here, in the check phase of the same loop turn, grouped
@@ -9741,7 +10140,14 @@ class Server {
         returnTurnList(list);
         return;
       }
-      for (Connection* c : list) {
+      const size_t n = list.size();
+      for (size_t i = 0; i < n;) {
+        Connection* c = list[i];
+        if (shares(c, n - i)) {
+          i = serveShared(list, i, n, /*batched=*/false);
+          continue;
+        }
+        i++;
         const int events = takeReady(c);
         if (c->ep.state < 2) c->server->epollOnConn(c, events);
       }
@@ -9777,9 +10183,16 @@ class Server {
         if (const size_t part = batchPart(n)) {
           i = serveBatches(list, part, sliceEnd);
         } else {
-          for (; i < n; i++) {
+          while (i < n) {
             if ((i & (kSliceCheck - 1)) == kSliceCheck - 1 && sliceOver(sliceEnd)) break;
             Connection* c = list[i];
+            if (shares(c, n - i)) {
+              // Up to the next look at the clock.
+              const size_t look = (i | (kSliceCheck - 1)) + ((i & (kSliceCheck - 1)) == kSliceCheck - 1 ? kSliceCheck : 0);
+              i = serveShared(list, i, look < n ? look : n, /*batched=*/false);
+              continue;
+            }
+            i++;
             const int events = takeReady(c);
             if (c->ep.state < 2) c->server->epollServe(c, events);
           }
@@ -9905,26 +10318,21 @@ class Server {
         const size_t end = n - i < part ? n : i + part;
         batches.begin(n, uv_hrtime());
         batchCount++;
-        for (; i < end; i++) {
+        while (i < end) {
           Connection* c = list[i];
+          if (shares(c, end - i)) {
+            i = serveShared(list, i, end, /*batched=*/true);
+            continue;
+          }
+          i++;
           const int events = takeReady(c);
           if (c->ep.state >= 2) continue;
-          // What its handlers do after they have answered, its own response
-          // waits for too when it is one that a turn without batches would
-          // have sent by then: over TLS as it is given, to a WebSocket before
-          // the continuations of its handlers run.
-          const bool own = c->tls != nullptr || c->isWebSocket;
+          const bool own = waitsForItself(c);
           const size_t before = writes.waiting();
           serving = c;
           c->server->epollServe(c, events);
           serving = nullptr;
-          const size_t held = writes.waiting();
-          const bool due = batches.served(uv_hrtime(), before + (own && held > before ? 1 : 0), held);
-          if (due) batchEarly++;
-          if (due || !writes.roomy()) {
-            sendHeld();
-            batches.resume(uv_hrtime());
-          }
+          countServed(before, own);
         }
         sendHeld();
         if (batches.at() / 1000000 >= until) break;
@@ -9932,6 +10340,328 @@ class Server {
       batching = !outer;
       if (outer) uv_prepare_stop(&heldPrepare);
       return i;
+    }
+
+    // What its handlers do after they have answered, the response of `c` itself
+    // waits for too when it is one that a turn without batches would have sent
+    // by then: over TLS as it is given, to a WebSocket before the
+    // continuations of its handlers run.
+    static bool waitsForItself(const Connection* c) { return c->tls != nullptr || c->isWebSocket; }
+    // A socket of the batch has been served; `before` writes were held when
+    // that began. What is held goes if its time is up.
+    MORO_ALWAYS_INLINE void countServed(size_t before, bool own) {
+      const size_t held = writes.waiting();
+      const bool due = batches.served(uv_hrtime(), before + (own && held > before ? 1 : 0), held);
+      if (due) batchEarly++;
+      if (due || !writes.roomy()) {
+        sendHeld();
+        batches.resume(uv_hrtime());
+      }
+    }
+
+    // ---- Shared calls ----
+    //
+    // Calling JavaScript costs as much as a short handler takes. Node wraps
+    // every call from outside: an object for the call to run on, the async
+    // context, a look at what process.nextTick and the promises have queued
+    // when it returns; and V8 has a way in and out of its own. A turn that has
+    // several sockets to serve pays that for each of them.
+    //
+    // In a shared call it is paid once. JavaScript is entered for the first of
+    // the sockets that has something for it, and a loop there - the package's,
+    // not the application's (packages/engine/index.js, "shared calls") - does
+    // that and asks for the next: nextShared() ends the service of the socket
+    // JS is done with, serves the following ones up to where JavaScript would
+    // be called for one of them, and says what there is to do. The order of
+    // everything is what it is without: a socket is read when the one before
+    // it is through, its response goes out, or is held, before the next one is
+    // read, and the clock is looked at between the two (serveBatches).
+    //
+    // The application cannot tell. Between two handlers the loop does what
+    // the end of one call and the beginning of another do: the async context
+    // is what it is at the beginning of a call, and what nextTick and the
+    // promises have queued runs - Node's own function for that, which its
+    // timers use in the same way between two callbacks. One thing is shared
+    // that was not: the object the call runs on, async_hooks' execution
+    // resource. AsyncLocalStorage keeps nothing on it where calls are shared
+    // (Node.js 24 and later); a tool that follows requests with an init hook of
+    // its own might, so as soon as there is one no call is shared any more.
+    //
+    // A shared call takes what is ordinary: HTTP/1 in the clear, one complete
+    // request in a read and nothing else, and reads of a WebSocket that are
+    // whole messages, all of them short (WsParser::wholeMessages). What takes no
+    // JavaScript is served in passing: a part of a request, a route the engine
+    // answers, a client between requests that hangs up. Everything else -
+    // several requests, an upgrade, a control frame, the end of a WebSocket,
+    // TLS, HTTP/2 - is served as it always was:
+    // nextShared() says that there is nothing more, JS returns, and
+    // serveShared() goes on with it from where it stands. So nothing that
+    // nextShared() does calls JavaScript, or allocates in its heap: optimised
+    // code calls it directly (fast_api.h).
+    //
+    // MORO_ENGINE_SHARED=0 turns it off (the package does not ask for it then).
+    struct SharedCall {
+      const std::vector<Connection*>& list;
+      size_t at;       // the next socket of it
+      const size_t end;
+      Server* const server;  // whose sockets these are: the callbacks are the server's
+      const bool batched;    // from serveBatches(): what a socket is answered with is held
+      SharedCall(const std::vector<Connection*>& l, size_t i, size_t e, Server* s, bool b)
+          : list(l), at(i), end(e), server(s), batched(b) {}
+
+      Connection* c = nullptr;  // in JS's hands: its service is not over
+      size_t before = 0;        // writes that were held when that began
+      bool own = false;         // (waitsForItself)
+      bool uncounted = false;   // it's over, and countServed() has not been told yet
+      // One whose read is not for JS's loop, and how far its service is.
+      enum class Left : uint8_t { None, Ended, Read, Parsed, Over };
+      Left how = Left::None;
+      Connection* left = nullptr;
+      ssize_t n = 0;       // what recv() said
+      int error = 0;
+      int events = 0;
+      ParseStatus st = ParseStatus::NeedMore;
+      // The messages of `c`. (Not initialised: most calls have none.)
+      uint32_t count = 0;
+      SharedPiece pieces[kWsKeep];
+      void leave(Connection* conn, Left h) {
+        left = conn;
+        how = h;
+      }
+    };
+    SharedCall* shared = nullptr;  // the innermost one on the stack
+    // The turns that are being served: more than one when a handler turns the
+    // loop itself. What is served inside it is served one call each: Node runs
+    // nothing that has been queued while a callback further up has not returned,
+    // and a shared call would.
+    unsigned turns = 0;
+    // A callback that is none of ours may do the same - a timer that waits for
+    // an answer that way - and counts as one more. It shows on the stack: Node's
+    // turns of the loop are served from one place there, the highest there is
+    // with no JavaScript above it, and those from further down.
+    uintptr_t checkAt = 0;  // that place, for the check phase (onCheck)
+    uintptr_t pollAt = 0;   // ... and for the poll phase (deferReady)
+    MORO_ALWAYS_INLINE bool turnedInside(uintptr_t& own, uintptr_t here) {
+      return here != own && !ownTurn(own, here);
+    }
+    MORO_NOINLINE bool ownTurn(uintptr_t& own, uintptr_t here) {
+      if (here < own || ready.empty()) return false;  // (stacks grow down on every target)
+      const ServerCallbacks& cb = ready.front()->server->cb_;
+      if (cb.insideJs == nullptr || cb.insideJs(cb.user)) return false;
+      own = here;
+      return true;
+    }
+    uint64_t sharedCalls = 0;
+    uint64_t sharedServed = 0;
+
+    // The fewest sockets left to serve that are worth one.
+#if defined(MORO_ENGINE_TEST_FAULTS)
+    // Test builds only: with MORO_ENGINE_TEST_SHARE_ALL=1 in the environment a
+    // single one is, so that every test runs through here.
+    const size_t kShareLeast = [] {
+      const char* e = std::getenv("MORO_ENGINE_TEST_SHARE_ALL");
+      return e && *e && *e != '0' ? size_t{1} : size_t{2};
+    }();
+#else
+    static constexpr size_t kShareLeast = 2;
+#endif
+
+    // Whether the read `c` is up for may be served in a shared call, as far as
+    // that can be told before it is read.
+    MORO_ALWAYS_INLINE bool sharable(const Connection* c) const {
+      if (c->ep.state != 1) return false;  // (one that has gone has no server either: limbo)
+      const Server* s = c->server;
+      if (!s->sharing_ || c->tls != nullptr || c->inputClosed || c->pendingWrites != 0 ||
+          (c->ep.readyEvents & ~(UV_READABLE | UV_DISCONNECT)) != 0) {
+        return false;
+      }
+      if (c->isWebSocket) return !c->wsClosing && c->wsParser != nullptr && s->cb_.onWsFlush != nullptr;
+      return (c->proto == 1 || (c->proto == 0 && !s->limits_.http2.enabled)) && !c->active && c->stagedCount == 0 &&
+             !c->aheadComplete && (c->rq == nullptr || emptied(c->rq));
+    }
+
+    // Whether a shared call is to begin with `c`, with `rest` sockets left to
+    // serve.
+    MORO_ALWAYS_INLINE bool shares(const Connection* c, size_t rest) const {
+      return rest >= kShareLeast && turns == 1 && sharable(c) && c->server->cb_.mayShare(c->server->cb_.user);
+    }
+
+    // Serves the sockets of `r`, one after another, until one of them has
+    // something for JavaScript: says what. kShareNone: there are no more, or
+    // the next one is not for a shared call.
+    uint32_t advanceShared(SharedCall& r) {
+      Server* const s = r.server;
+      while (r.at < r.end) {
+        Connection* c = r.list[r.at];
+        if (c->ep.state >= 2) {
+          (void)takeReady(c);
+          r.at++;
+          continue;
+        }
+        if (c->server != s || !sharable(c)) return kShareNone;
+        const int events = takeReady(c);
+        r.at++;
+        r.before = writes.waiting();
+        r.own = c->isWebSocket;
+        // The service of a socket, as epollOnConn() begins it.
+        const ssize_t n = socketRecv(c->ep.fd, s->readBuf_.get(), s->epollRead_, 0);
+        if (n <= 0) {
+          const int error = errno;
+          if (!c->isWebSocket) {
+            // (No request of it is with a handler: nobody is told.)
+            s->epollReadEnded(c, events, n, error);
+            if (r.batched) countServed(r.before, false);
+            continue;
+          }
+          r.error = error;
+          r.n = n;
+          r.events = events;
+          r.leave(c, SharedCall::Left::Ended);
+          return kShareNone;
+        }
+        if ((++c->ep.reads & 1023u) == 0) s->epollReadPeerCpu(c);
+        r.n = n;
+        if (c->isWebSocket) {
+          r.count = 0;
+          SharedPiece* const pieces = r.pieces;
+          uint32_t k = 0;
+          const uint32_t count = c->wsParser->wholeMessages(
+              reinterpret_cast<uint8_t*>(s->readBuf_.get()), static_cast<size_t>(n), kWsKeepBytes, kWsKeep,
+              [&](const char* data, size_t len, bool isBinary) {
+                pieces[k++] = SharedPiece{data, static_cast<uint32_t>(len), isBinary};
+              });
+          if (count == 0) {
+            r.leave(c, SharedCall::Left::Read);
+            return kShareNone;
+          }
+          r.count = count;
+          r.c = c;
+          sharedServed++;
+          if (count > 1) c->wsParser->handing(true);
+          s->shareMessages(c, static_cast<size_t>(n));
+          return count == 1 ? kShareMessage : kShareMessages;
+        }
+        if (r.batched) serving = c;
+        const SharedRead what = s->shareRequest(c, static_cast<size_t>(n), r.st);
+        serving = nullptr;
+        if (what == SharedRead::Done) {
+          if (r.batched) countServed(r.before, false);
+          continue;
+        }
+        if (what == SharedRead::Left) {
+          r.leave(c, SharedCall::Left::Parsed);
+          return kShareNone;
+        }
+        r.c = c;
+        sharedServed++;
+        return kShareRequest;
+      }
+      return kShareNone;
+    }
+
+    // JS is done with `r.c`: the rest of its service. False when what then is
+    // left may call JavaScript: serveShared() has to do it.
+    bool finishShared(SharedCall& r) {
+      Connection* const c = r.c;
+      Server* const s = r.server;
+      if (r.batched) serving = c;
+      if (r.own) s->sharedMessagesDone(c);
+      else s->sharedRequestDone(c);
+      serving = nullptr;
+      r.c = nullptr;
+      r.uncounted = r.batched;
+      if (r.own && (overBudget(s) || !c->rq->pending.empty())) [[unlikely]] {
+        // (settleHeld() may close a WebSocket, and that is told to JS. And what
+        // its client has sent while a handler of it has turned the loop is
+        // delivered to JS.)
+        r.leave(c, SharedCall::Left::Over);
+        return false;
+      }
+      return true;
+    }
+    static bool overBudget(const Server* s) { return s->mem_->held > s->mem_->limit; }
+
+    uint32_t nextShared() {
+      if (shared == nullptr) return kShareNone;
+      const BetweenItems between(shared->server);
+      SharedCall& r = *shared;
+      if (r.c != nullptr && !finishShared(r)) return kShareNone;
+      if (r.uncounted) {
+        r.uncounted = false;
+        countServed(r.before, r.own);
+      }
+      if (r.left != nullptr) return kShareNone;
+      return advanceShared(r);
+    }
+    void sentShared() {
+      if (shared == nullptr || shared->c == nullptr || !shared->own) return;
+      const BetweenItems between(shared->server);
+      (void)finishShared(*shared);
+    }
+    // JavaScript is on the stack (Calling), but it is the package's loop: no
+    // handler is.
+    struct BetweenItems {
+      explicit BetweenItems(Server* server) : s(server) { s->calls_--; }
+      ~BetweenItems() { s->calls_++; }
+      BetweenItems(const BetweenItems&) = delete;
+      BetweenItems& operator=(const BetweenItems&) = delete;
+      Server* const s;
+    };
+
+    // Serves sockets of the list from `i` on - which is sharable() - and stops
+    // at `end`, or before one that is not for a shared call. Returns where.
+    MORO_NOINLINE size_t serveShared(const std::vector<Connection*>& list, size_t i, size_t end, bool batched) {
+      Server* const s = list[i]->server;
+      SharedCall r(list, i, end, s, batched);
+      const uint32_t kind = advanceShared(r);
+      if (kind != kShareNone) {
+        SharedCall* const outer = shared;  // (a handler that turns the loop is inside another one)
+        shared = &r;
+        sharedCalls++;
+        {
+          const Calling js(s);
+          s->cb_.onShared(s->cb_.user, kind);
+        }
+        shared = outer;
+      }
+      // JS has returned. What it left: the socket that was in its hands when it
+      // was stopped (an exception out of a nextTick callback, a thread that
+      // ends); one that its thread may have no room for; and one whose read
+      // was not for its loop.
+      if (r.c != nullptr) (void)finishShared(r);
+      Connection* c = r.left;
+      if (c != nullptr && c->ep.state >= 2) c = nullptr;  // (it has gone meanwhile: something that ran last has turned the loop)
+      if (c != nullptr && r.how == SharedCall::Left::Over) {
+        if (!c->rq->pending.empty()) [[unlikely]] s->wsTakeKept(c);
+        s->settleHeld(c);
+        c = nullptr;
+      }
+      if (r.uncounted) countServed(r.before, r.own);
+      if (c != nullptr) {
+        // (No other socket has been read since: what this one brought is
+        // where recv() put it.)
+        const bool own = waitsForItself(c);
+        const size_t before = writes.waiting();
+        if (batched) serving = c;
+        switch (r.how) {
+          case SharedCall::Left::Ended:
+            s->epollReadEnded(c, r.events, r.n, r.error);
+            break;
+          case SharedCall::Left::Read:
+            s->onTransportData(c, s->readBuf_.get(), static_cast<size_t>(r.n));
+            break;
+          case SharedCall::Left::Parsed:
+            s->dispatchBatch(c, r.st);
+            s->reading_ = nullptr;
+            if (!s->rest(c)) s->settleHeld(c);
+            break;
+          default:
+            break;
+        }
+        serving = nullptr;
+        if (batched) countServed(before, own);
+      }
+      return r.at;
     }
 
     // Whether a write for `c` can be held now, if it is no larger than
@@ -9987,7 +10717,7 @@ class Server {
 #if defined(MORO_ENGINE_TEST_FAULTS)
       const ssize_t r = ::send(c->ep.fd, p, std::min<size_t>(piece.len, testHeldSend()), MSG_DONTWAIT | MSG_NOSIGNAL);
 #else
-      const ssize_t r = ::send(c->ep.fd, p, piece.len, MSG_DONTWAIT | MSG_NOSIGNAL);
+      const ssize_t r = socketSend(c->ep.fd, p, piece.len, MSG_DONTWAIT | MSG_NOSIGNAL);
 #endif
       if (r == static_cast<ssize_t>(piece.len)) return;
       // (To a connection being closed, what its socket takes at once is all
@@ -10014,6 +10744,178 @@ class Server {
     // The process (or the thread) is ending from inside a handler.
     static void flushForThread() {
       if (EpollLoop* u = loopSlots().epoll) u->sendHeld();
+    }
+
+    // ---- Closed connections ----
+    //
+    // A connection is closed in two steps. Its watcher is stopped where that is
+    // decided, and libuv has nothing more to say about it. The descriptor is
+    // closed and the Connection taken apart on a clean stack: somebody further
+    // up may be reading it, and with the last of them the Server goes as well.
+    // libuv has such a place in every turn, the close callbacks at its end, and
+    // stays awake to get there; so one handle is closed for all the connections
+    // of a turn, and its callback sees to them.
+    //
+    // The memory and the watcher are kept, for the connections that come next.
+    // A client that opens a connection for every few requests has the engine
+    // make and unmake one each time, and most of the system calls that took
+    // were libuv's, checking a descriptor at uv_poll_init() that accept4() has
+    // just made: added to the epoll set to see if that works, taken out again,
+    // and made non-blocking, which it is. A watcher that has been stopped is what
+    // uv_poll_init() leaves behind, but for the number of the descriptor. It is
+    // given the new one. That number is a field of libuv's own, so libuv is asked
+    // first, once a thread, whether it is where it looks (uv_fileno); if not,
+    // watchers are made and closed as they always were.
+    //
+    // A handler that turns the loop itself has it come here too. What the
+    // functions of the connection's server are in the middle of, the server
+    // keeps (Server::Calling). But the lists that a turn is served from may have
+    // any connection of the loop: the memory of one that goes while a turn is
+    // on the stack stays what it is, a connection that is closed, and is used
+    // again when there is none.
+    std::vector<Connection*> gone;
+    uv_prepare_t bell;     // closed for those in `gone`, not used for anything else
+    bool ringing = false;
+    std::vector<Connection*> spare;  // as new, each with a watcher that is stopped
+    std::vector<Connection*> limbo;  // the same (state 2), or without one (3), and maybe on a list still
+    static constexpr size_t kSpareMost = 256;
+    size_t unwatching = 0;  // watchers being closed: there were spares enough
+    bool ending = false;    // the thread is: nothing is kept any more
+    enum class Rebinds : uint8_t { Unknown, Yes, No };
+    Rebinds rebinding = Rebinds::Unknown;
+    bool reusing = true;    // false once the kernel had no room for another watch (connectionFor)
+
+    // `c` is closed and its watcher stopped: the rest comes at the end of the
+    // turn.
+    void bury(Connection* c) {
+      if (rebinding == Rebinds::Unknown) rebinding = rebinds(&c->ep.poll) ? Rebinds::Yes : Rebinds::No;
+      if (rebinding == Rebinds::No) {
+        // libuv has to be done with the watcher before its descriptor is closed.
+        uv_close(reinterpret_cast<uv_handle_t*>(&c->ep.poll), [](uv_handle_t* h) {
+          Connection* conn = static_cast<Connection*>(h->data);
+          conn->server->epollBuried(conn);
+        });
+        return;
+      }
+      gone.push_back(c);
+      if (ringing) return;
+      ringing = true;
+      uv_prepare_init(loop, &bell);
+      bell.data = this;
+      uv_close(reinterpret_cast<uv_handle_t*>(&bell), onBell);
+    }
+    static void onBell(uv_handle_t* h) {
+      EpollLoop* u = static_cast<EpollLoop*>(h->data);
+      u->ringing = false;  // (one that is closed from here on is for the next time)
+      if (u->turns == 0 && !u->limbo.empty()) [[unlikely]] u->endLimbo();
+      std::vector<Connection*> list;
+      list.swap(u->gone);
+      // (The last one first, as libuv calls the handles back that are closed in
+      // one turn. That can be told: from which server is gone first.)
+      for (size_t i = list.size(); i-- > 0;) list[i]->server->epollBuried(list[i]);  // may delete the Server, with the last one of it
+      list.clear();
+      if (u->gone.empty() && list.capacity() <= 4 * kPollBatch) u->gone.swap(list);
+    }
+    // Nothing refers to `c` any more, but maybe a list that a turn is served
+    // from.
+    void recycle(Connection* c) {
+      if (rebinding == Rebinds::No) {
+        if (turns == 0) {
+          delete c;
+          return;
+        }
+        c->~Connection();
+        new (c) Connection();
+        c->ep.state = 3;
+        limbo.push_back(c);
+        return;
+      }
+      // (All it had goes now, whatever becomes of the memory. The watcher is on
+      // libuv's list of handles, by address: it stays where it is.)
+      alignas(uv_poll_t) char poll[sizeof(uv_poll_t)];
+      std::memcpy(poll, &c->ep.poll, sizeof poll);
+      c->~Connection();
+      new (c) Connection();
+      std::memcpy(static_cast<void*>(&c->ep.poll), poll, sizeof poll);
+      // The number of its descriptor is free, and somebody else's next: by the
+      // time the watcher is closed, libuv would stop watching that one with it.
+      c->ep.poll.io_watcher.fd = -1;
+      c->ep.state = 2;
+      if (turns != 0) limbo.push_back(c);
+      else keep(c);
+    }
+    void keep(Connection* c) {
+      if (reusing && !ending && spare.size() < kSpareMost) spare.push_back(c);
+      else unwatch(c);
+    }
+    void unwatch(Connection* c) {
+      struct Closing {
+        EpollLoop* loop;
+        Connection* c;
+      };
+      unwatching++;
+      c->ep.poll.data = new Closing{this, c};
+      uv_close(reinterpret_cast<uv_handle_t*>(&c->ep.poll), [](uv_handle_t* h) {
+        const std::unique_ptr<Closing> closing(static_cast<Closing*>(h->data));
+        closing->loop->unwatching--;
+        delete closing->c;  // (and `h` with it)
+      });
+    }
+    MORO_NOINLINE void endLimbo() {
+      std::vector<Connection*> list;
+      list.swap(limbo);
+      for (Connection* c : list) {
+        if (c->ep.state == 3) delete c;
+        else keep(c);
+      }
+    }
+    // Whether a stopped watcher can be given another descriptor.
+    static bool rebinds(uv_poll_t* poll) {
+#if defined(MORO_ENGINE_TEST_FAULTS)
+      // Test builds only: MORO_ENGINE_TEST_NO_REBIND=1 has it say no.
+      static const bool never = [] {
+        const char* e = std::getenv("MORO_ENGINE_TEST_NO_REBIND");
+        return e && *e && *e != '0';
+      }();
+      if (never) return false;
+#endif
+      uv__io_t& w = poll->io_watcher;
+      if (w.events != 0 || w.pevents != 0) return false;
+      const int was = w.fd;
+      const int other = was + 1;
+      w.fd = other;
+      uv_os_fd_t said = -1;
+      const bool yes = uv_fileno(reinterpret_cast<const uv_handle_t*>(poll), &said) == 0 && said == other;
+      w.fd = was;
+      return yes;
+    }
+    // A Connection for `fd`, its watcher ready to be started; null when there
+    // is none to be had.
+    Connection* connectionFor(int fd) {
+      if (!spare.empty()) {
+        Connection* c = spare.back();
+        spare.pop_back();
+        c->ep.poll.io_watcher.fd = fd;
+        return c;
+      }
+      Connection* c = new Connection();
+      const int r = uv_poll_init(loop, &c->ep.poll, fd);
+      if (r == 0) return c;
+      delete c;
+      // The kernel has a limit for what a user watches, all processes together,
+      // and it is reached. This is where that is found out, and the connection
+      // refused; for a watcher that is only given another descriptor libuv finds
+      // it out later, takes it for impossible, and ends the process. So from
+      // here on there are none.
+      if (r == UV_ENOSPC) {
+        reusing = false;
+        dropSpare();
+      }
+      return nullptr;
+    }
+    void dropSpare() {
+      for (Connection* c : spare) unwatch(c);
+      std::vector<Connection*>().swap(spare);
     }
 
     // ---- time slice ----
@@ -10386,7 +11288,13 @@ class Server {
       uv_close(reinterpret_cast<uv_handle_t*>(&u->check), onCheckClosed);
       uv_close(reinterpret_cast<uv_handle_t*>(&u->spin), onSpinClosed);
       uv_close(reinterpret_cast<uv_handle_t*>(&u->heldPrepare), onHeldPrepareClosed);
-      while (!u->checkClosed || !u->spinClosed || !u->heldPrepareClosed) uv_run(u->loop, UV_RUN_ONCE);
+      u->ending = true;
+      u->turns = 0;  // (one that is on the stack does not go on)
+      u->endLimbo();
+      u->dropSpare();
+      while (!u->checkClosed || !u->spinClosed || !u->heldPrepareClosed || u->ringing || u->unwatching != 0) {
+        uv_run(u->loop, UV_RUN_ONCE);
+      }
       if (u->emfileFd >= 0) ::close(u->emfileFd);
       delete u;
     }
@@ -10495,7 +11403,14 @@ class Server {
   }
 
   void epollAcceptFd(int fd, uint8_t brings) {
-    Connection* c = new Connection();
+    Connection* c = epoll_->connectionFor(fd);
+    // (A descriptor libuv has for somebody else is refused: at uv_poll_init(),
+    // or here for a watcher that did not go through it.)
+    if (c == nullptr || uv_poll_start(&c->ep.poll, UV_READABLE | UV_DISCONNECT, onConnPoll) != 0) {
+      if (c != nullptr) epoll_->unwatch(c);
+      ::close(fd);
+      return;
+    }
     c->server = this;
     c->freshKiB = brings;
     mem_->fresh += size_t{brings} * 1024;
@@ -10504,12 +11419,7 @@ class Server {
     c->ep.reads = 0;
     c->ep.poll.data = c;
     epollReadPeerCpu(c);
-    if (uv_poll_init(loop_, &c->ep.poll, fd) != 0) {
-      ::close(fd);
-      delete c;
-      return;
-    }
-    liveHandles_++;  // balanced by freeConnection (from onConnPollClosed)
+    liveHandles_++;  // balanced by freeConnection (from epollBuried)
     epoll_->noteAccept();
     attachConnection(c);
     if (!readBuf_) {
@@ -10517,7 +11427,6 @@ class Server {
       readBufSize_ = 65536;
     }
     epollRead_ = readBufSize_;
-    uv_poll_start(&c->ep.poll, UV_READABLE | UV_DISCONNECT, onConnPoll);
   }
 
   // libuv reports a socket error (POLLERR) as a negative status and stops
@@ -10538,10 +11447,16 @@ class Server {
     if (c->ep.state >= 2) return;
     if (status < 0) {
       if (c->ep.eofSeen) return;
-      uv_poll_start(&c->ep.poll, UV_READABLE | UV_DISCONNECT | (c->ep.wantOut ? UV_WRITABLE : 0), onConnPoll);
       events = UV_READABLE | kEpollError;
+      // (Most end with the read that this brings about, and are not watched
+      // again for it: epollOnConn. One that has had its read for this turn is.)
+      if (!c->server->epoll_->deferReady(c, events)) c->server->epollWatch(c);
+      return;
     }
     c->server->epoll_->deferReady(c, events);
+  }
+  void epollWatch(Connection* c) {
+    uv_poll_start(&c->ep.poll, UV_READABLE | UV_DISCONNECT | (c->ep.wantOut ? UV_WRITABLE : 0), onConnPoll);
   }
 
   void epollReadPeerCpu(Connection* c) {
@@ -10556,6 +11471,16 @@ class Server {
   // (EpollLoop::serveAll), as it was when that loop was its only caller; the
   // turns that go by the clock and the sockets that waited call epollServe.
   MORO_ALWAYS_INLINE void epollOnConn(Connection* c, int events) {
+    epollOnEvents(c, events);
+    if ((events & kEpollError) && c->ep.state < 2) [[unlikely]] epollWatchAgain(c);
+  }
+  // libuv stopped watching a socket it reported an error of. If the read did
+  // not end the connection, there was something to read ahead of the error: the
+  // next turn has the rest.
+  MORO_NOINLINE void epollWatchAgain(Connection* c) {
+    if (!uv_is_active(reinterpret_cast<uv_handle_t*>(&c->ep.poll))) epollWatch(c);
+  }
+  MORO_ALWAYS_INLINE void epollOnEvents(Connection* c, int events) {
     if (events & UV_WRITABLE) {
       epollFlush(c);
       // A write that failed ends the connection in this turn's completion
@@ -10563,19 +11488,40 @@ class Server {
       if (c->ep.state >= 2 || c->ep.writeError) return;
     }
     if (!(events & (UV_READABLE | UV_DISCONNECT))) return;
+    if (calls_ != 0) [[unlikely]] return epollReadInside(c, events);
+    epollReadNow(c, events);
+  }
+  // A handler turns the loop, and the read that it was called from is not
+  // through: what that one brought is still in readBuf_, and is gone through
+  // when the handler has returned. This read gets a buffer of its own.
+  MORO_NOINLINE void epollReadInside(Connection* c, int events) {
+    inside_ = true;
+    std::unique_ptr<char[]> outer(new char[readBufSize_]);
+    outer.swap(readBuf_);
+    epollReadNow(c, events);
+    outer.swap(readBuf_);
+  }
+  MORO_ALWAYS_INLINE void epollReadNow(Connection* c, int events) {
     // One buffer per socket per turn (epollRead_: the whole of it, or less
     // while sockets are waiting for their turn - EpollLoop::serveWaiting),
     // copied out or not (recvFlags: epollDiscard).
-    const ssize_t n = ::recv(c->ep.fd, readBuf_.get(), epollRead_, c->ep.recvFlags);
+    const ssize_t n = socketRecv(c->ep.fd, readBuf_.get(), epollRead_, c->ep.recvFlags);
     if (n > 0) {
       if ((++c->ep.reads & 1023u) == 0) epollReadPeerCpu(c);  // the peer may have moved CPU
+      // (Before what was read is gone through: a handler may turn the loop, and
+      // wants to hear that its client is gone.)
+      if (events & kEpollError) [[unlikely]] epollWatchAgain(c);
       // Level-triggered: anything left in the socket raises the next event.
       onTransportData(c, readBuf_.get(), static_cast<size_t>(n));
       return;
     }
+    epollReadEnded(c, events, n, errno);
+  }
+  // A recv() that brought nothing (`n` of 0 or less).
+  void epollReadEnded(Connection* c, int events, ssize_t n, int error) {
     // (An error report that recv() has nothing to say about would be
     // reported again on every turn: it ends the connection, as it always did.)
-    if (n < 0 && (errno == EINTR || ((errno == EAGAIN || errno == EWOULDBLOCK) && !(events & kEpollError))))
+    if (n < 0 && (error == EINTR || ((error == EAGAIN || error == EWOULDBLOCK) && !(events & kEpollError))))
       return;  // a half-close with the receive queue drained: the FIN arrives as recv() == 0 next
     if (!c->ep.eofSeen) {
       c->ep.eofSeen = true;
@@ -10729,10 +11675,10 @@ class Server {
     c->ep.pendingBytes = 0;
   }
 
-  // The socket is closed once libuv has let go of its watcher (the close
-  // callback), never before: the descriptor number could be reused by the
-  // next accept while libuv still had it in its table. The Connection is
-  // freed from that same callback, on a clean stack.
+  // The socket is closed once libuv has let go of its watcher, never before:
+  // the descriptor number could be reused by the next accept while libuv still
+  // had it in its table. That is at the end of the turn, with what else is left
+  // of the connection (EpollLoop, "Closed connections").
   void epollCloseConn(Connection* c) {
     if (c->ep.state >= 2) return;
     c->ep.state = 2;
@@ -10749,15 +11695,19 @@ class Server {
     // outlive the Connection.
     epoll_->forget(c);
     uv_poll_stop(&c->ep.poll);
-    uv_close(reinterpret_cast<uv_handle_t*>(&c->ep.poll), onConnPollClosed);
+    epoll_->bury(c);
   }
-  static void onConnPollClosed(uv_handle_t* h) {
-    Connection* c = static_cast<Connection*>(h->data);
+  // At the end of the turn it was closed in.
+  void epollBuried(Connection* c) {
+    if (c->ep.moving) {
+      epollMoved(c);
+      return;
+    }
     if (c->ep.fd >= 0) {
       ::close(c->ep.fd);
       c->ep.fd = -1;
     }
-    c->server->freeConnection(c);  // may delete the Server (checkFullyClosed)
+    freeConnection(c);  // may delete the Server (checkFullyClosed)
   }
 
   void epollCloseListener() {
@@ -10834,6 +11784,7 @@ class Server {
       if (c && !c->closing) doClose(c);
       return;
     }
+    const Calling js(this);
     if (kind == kNotifyAborted) {
       if (cb_.onAborted) cb_.onAborted(cb_.user, reqId);
     } else {
@@ -10890,6 +11841,11 @@ class Server {
   bool batchOn_ = false;
   bool wsAutoUpgrade_ = false;
   uint32_t* batchControl_ = nullptr;
+  uint32_t* batchSlots_ = nullptr;
+  // Shared calls: the binding's words for what JS is to do (setShareInfo), and
+  // whether this server's calls may be shared.
+  uint32_t* shareInfo_ = nullptr;
+  bool sharing_ = false;
   // The connection whose HTTP/1 batch JS is looping over right now (null
   // outside onRequestBatch, and from the moment JS returns from it).
   Connection* batchLoopConn_ = nullptr;
@@ -10939,6 +11895,10 @@ class Server {
   bool pressOn_ = false;               // ...running
   std::unordered_map<Connection*, PressSeen> pressSeen_;  // what the last look found, per connection owed more than kHeldFree
   Connection* reading_ = nullptr;      // the connection whose read is on the stack
+  uint32_t calls_ = 0;                 // calls into JavaScript that have not returned (Calling)
+  bool inside_ = false;                // something was read, or the sweep came by, while there was one
+  bool late_ = false;                  // ... and something waits for them to
+  std::vector<Connection*> lateConns_; // the connections that do
 
   // HTTP/2 (see the "HTTP/2" section).
   std::vector<Connection*> h2Free_;      // request Connections ready for reuse
@@ -11007,6 +11967,27 @@ class Server {
  public:
   ServerCallbacks& callbacks() { return cb_; }
 };
+
+#if defined(__linux__)
+// From JavaScript, inside a shared call or not: a caller that kept the
+// functions finds nothing to do.
+inline uint32_t Server::nextShared() {
+  EpollLoop* u = EpollLoop::slot();
+  return u != nullptr ? u->nextShared() : static_cast<uint32_t>(kShareNone);
+}
+inline void Server::sentShared() {
+  if (EpollLoop* u = EpollLoop::slot()) u->sentShared();
+}
+inline void Server::dropSpareConnections() {
+  if (EpollLoop* u = EpollLoop::slot()) u->dropSpare();
+}
+inline const Server::SharedPiece* Server::sharedPieces(uint32_t& count) {
+  EpollLoop* u = EpollLoop::slot();
+  const EpollLoop::SharedCall* r = u != nullptr ? u->shared : nullptr;
+  count = r != nullptr && r->c != nullptr && r->own ? r->count : 0;
+  return count != 0 ? r->pieces : nullptr;
+}
+#endif
 
 }  // namespace engine
 }  // namespace moro

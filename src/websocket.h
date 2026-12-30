@@ -346,6 +346,7 @@ class WsParser {
   bool consume(uint8_t* data, size_t len, OnMessage&& onMessage,
                OnControl&& onControl, OnBuffer&& onBuffer) {
     if (failed_) return false;
+    const Consuming consuming(consuming_);
     size_t i = 0;
     while (i < len) {
       switch (state_) {
@@ -486,6 +487,51 @@ class WsParser {
     return true;
   }
 
+  // A read of which every byte belongs to whole messages, each a frame of its
+  // own: a text or binary frame with FIN and no RSV bit, `most` bytes at the
+  // most, `room` of them at the most, with nothing in progress from an earlier
+  // read and nothing begun at the end. Then they are unmasked in place (§5.3),
+  // the text among them validated (§5.6), out(data, length, isBinary) is
+  // called for each, and how many there are is returned. For any other read -
+  // a control frame, a fragment, a compressed message, a frame that breaks a
+  // rule, text that is not UTF-8 - the answer is 0, and the bytes and the
+  // parser are what they were: the read is consume()'s. (And what out() has
+  // been called with by then is void.)
+  template <typename Out>
+  uint32_t wholeMessages(uint8_t* data, size_t len, size_t most, uint32_t room, Out&& out) {
+    if (failed_ || state_ != State::Header || hdrHave_ != 0 || inMessage_) return 0;
+    // First a look that changes nothing.
+    uint32_t count = 0;
+    for (size_t i = 0; i < len; count++) {
+      size_t head, n;
+      if (count == room || !wholeFrame(data + i, len - i, most, head, n)) return 0;
+      i += head + n;
+    }
+    for (size_t i = 0; i < len;) {
+      size_t head, n;
+      (void)wholeFrame(data + i, len - i, most, head, n);
+      const uint8_t* const mask = data + i + head - 4;
+      char* const p = reinterpret_cast<char*>(data) + i + head;
+      const bool isBinary = data[i] == 0x82;
+      if (unmaskSeen(p, n, mask) && !isBinary) {
+        Utf8Validator utf8;
+        if (!utf8.accept(std::string_view(p, n)) || !utf8.complete()) {
+          // As it was: masked again, this one and those before it.
+          for (size_t k = 0; k <= i;) {
+            (void)wholeFrame(data + k, len - k, most, head, n);
+            (void)unmaskSeen(reinterpret_cast<char*>(data) + k + head, n, data + k + head - 4);
+            k += head + n;
+          }
+          return 0;
+        }
+      }
+      out(p, n, isBinary);
+      i += head + n;
+    }
+    readLeft_ = 0;
+    return count;
+  }
+
   const Limits& limits() const { return limits_; }
 
   // Inside a callback: whether the buffer being consumed holds more bytes
@@ -494,12 +540,34 @@ class WsParser {
   // record, with.) Outside a callback it is what the last one left.
   bool moreInRead() const { return readLeft_ != 0; }
 
+  // What a callback does may bring more bytes of the same peer: the
+  // application turns the event loop in it. Whether they can be consumed there
+  // and then. Not while something of the read that the callback belongs to is
+  // still ahead of them, or the message it was called for is still in the
+  // buffer here: they are to be kept until consume() has returned. The same for
+  // messages that have been handed over together (handing), which the
+  // application is given one after another.
+  bool ready() const {
+    return !handing_ &&
+           (!consuming_ || (readLeft_ == 0 && state_ == State::Header && hdrHave_ == 0 && !inMessage_));
+  }
+  void handing(bool several) { handing_ = several; }
+
   // Close code the caller should fail the connection with; meaningful only
   // after consume() has returned false.
   uint16_t failCode() const { return failCode_; }
 
  private:
   enum class State : uint8_t { Header, ExtLen, MaskKey, Payload };
+  // consume() is on the stack.
+  struct Consuming {
+    explicit Consuming(bool& f) : flag(f), was(f) { flag = true; }
+    ~Consuming() { flag = was; }
+    Consuming(const Consuming&) = delete;
+    Consuming& operator=(const Consuming&) = delete;
+    bool& flag;
+    const bool was;
+  };
 
   // consume() without an onBuffer: every buffered message goes to onMessage.
   struct LeaveBuffer {
@@ -578,6 +646,45 @@ class WsParser {
       if (!utf8_.accept(std::string_view(reinterpret_cast<char*>(b), n)) || !utf8_.complete()) return kNotText;
     }
     return n;
+  }
+
+  // The header of a frame wholeMessages() takes, if `p` begins with one and all
+  // of the frame is there: how long the header is, and the payload.
+  bool wholeFrame(const uint8_t* p, size_t avail, size_t most, size_t& head, size_t& n) const {
+    if (avail < kShortHeader || (p[0] != 0x81 && p[0] != 0x82) || !(p[1] & 0x80)) return false;
+    n = p[1] & 0x7F;
+    head = kShortHeader;
+    if (n > 125) {
+      // §5.2: the length in the next two bytes, and not one that would have
+      // fitted into the first. (127: eight bytes of length, none of ours.)
+      if (n != 126 || avail < kShortHeader + 2) return false;
+      n = (static_cast<size_t>(p[2]) << 8) | p[3];
+      if (n < 126) return false;
+      head = kShortHeader + 2;
+    }
+    return n <= most && n <= limits_.maxMessageSize && avail - head >= n;
+  }
+
+  // Unmasks p[0..n) in place, or masks it again, which is the same (§5.3).
+  // Whether a byte of the result has its high bit set.
+  static bool unmaskSeen(char* p, size_t n, const uint8_t* mask) {
+    uint32_t m;
+    std::memcpy(&m, mask, 4);
+    const uint64_t key = (static_cast<uint64_t>(m) << 32) | m;
+    uint64_t seen = 0;
+    size_t k = 0;
+    for (; k + 8 <= n; k += 8) {
+      uint64_t w;
+      std::memcpy(&w, p + k, 8);
+      w ^= key;
+      std::memcpy(p + k, &w, 8);
+      seen |= w;
+    }
+    for (; k < n; ++k) {
+      p[k] = static_cast<char>(static_cast<uint8_t>(p[k]) ^ mask[k & 3]);
+      seen |= static_cast<uint8_t>(p[k]);
+    }
+    return (seen & 0x8080808080808080ull) != 0;
   }
 
   // Both base header bytes are in hdr_; validate them and decide what the
@@ -769,6 +876,8 @@ class WsParser {
   Limits limits_{};
   State state_ = State::Header;
   bool failed_ = false;
+  bool consuming_ = false;
+  bool handing_ = false;
   uint16_t failCode_ = 1002;  // §7.4.1 close code for the failure (see failCode())
 
   // Base header accumulator (§5.2 first two bytes).

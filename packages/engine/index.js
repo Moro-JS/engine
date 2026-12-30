@@ -607,6 +607,139 @@ function messageTrampolines(read, report) {
   };
 }
 
+// ---- shared calls -----------------------------------------------------------
+//
+// Several sockets of a loop turn have something for JavaScript, and the engine
+// calls it once for all of them (epoll transport; src/server.h, "Shared
+// calls"): dispatchShared() is that call. It hands one request, or the messages
+// of one WebSocket, to the callback it is for, through the wrapper above that
+// the engine would have entered; then it asks the engine for the next, which
+// is read from its socket only now, until there is none.
+//
+// Between two of them it does what Node does between two calls from outside:
+//  - What AsyncLocalStorage holds is put back to what a callback starts with,
+//    nothing: a user entered for one request is not there for the next.
+//  - What process.nextTick and the promises have queued runs, and rejections
+//    nobody handles are seen to. `runNextTicks` is what Node's own timers call
+//    between two of theirs, and the only name it has outside of Node. What it
+//    throws goes to the process's 'uncaughtException', as ever; the engine
+//    calls again for the sockets that are left.
+// So a handler finds everything as if it had been called by itself. Where that
+// cannot be had, nothing is shared: before Node.js 24 and with
+// --no-async-context-frame, where an AsyncLocalStorage keeps what it holds on
+// the object a callback runs on, which these have in common; and as soon as
+// some tool has an init hook (async_hooks), as it may keep things there too.
+//
+// MORO_ENGINE_SHARED=0 turns it off (diagnostics).
+const NO_PATH = 0xffffffff;
+
+// With --pending-deprecation the name leads to a function that warns and calls
+// the one it stands for, which is its prototype. Anything else that has been
+// put there is not Node's, and nothing is shared.
+const runNextTicks = (() => {
+  let fn = process._tickCallback;
+  while (typeof fn === 'function' && fn.name !== 'runNextTicks') fn = Object.getPrototypeOf(fn);
+  return fn;
+})();
+
+// Whether there is an init hook, asked at the beginning of a call: a resource
+// without a type is refused then. (Once there was one, there is.)
+const NO_TYPE = { triggerAsyncId: 0, requireManualDestroy: true };
+let hooked = false;
+function initHooked(AsyncResource) {
+  if (hooked) return true;
+  try {
+    new AsyncResource('', NO_TYPE);
+  } catch {
+    hooked = true;
+  }
+  return hooked;
+}
+// The same, asked behind every item: a tool may come to have its hook inside a
+// handler, the first time it is used, and what it has kept on the object of
+// this call is not for the next item. This way costs nothing. Node.js marks
+// each promise that is made while there is such a hook; as long as V8 knows of
+// none, compiled code makes this one and looks at it without doing either; and
+// with the first hook V8 throws that code away. (An async function's
+// constructor is V8's own Promise, whatever the global one is by now.)
+//
+// A hook that asks not to be told of promises (`trackPromises: false`) leaves
+// no mark. A tool with such a one cannot follow a request through an `await`,
+// so it hardly keeps anything for one; and when it is used for the first time
+// is with the first requests, behind which the costly question is asked as well.
+const EnginePromise = (async () => {})().constructor;
+const nothing = () => {};
+let promiseMark;
+let early = 10000;
+function nowHooked(AsyncResource) {
+  if (early > 0) {
+    early--;
+    if (initHooked(AsyncResource)) return true;
+  }
+  return (hooked ||= new EnginePromise(nothing)[promiseMark] !== undefined);
+}
+
+// Whether V8 has the contexts here (contextReader tries it out, once), and
+// Node.js the mark.
+let contexts;
+function canShare(binding) {
+  if (process.env.MORO_ENGINE_SHARED === '0' || typeof runNextTicks !== 'function') return false;
+  if (typeof binding._sharedNext !== 'function' || typeof binding._setAsyncContext !== 'function') return false;
+  if (contexts === undefined) {
+    const { AsyncResource } = require('async_hooks');
+    const marks = Object.getOwnPropertySymbols(new AsyncResource('MOROENGINE', { requireManualDestroy: true }));
+    promiseMark = marks.find((symbol) => symbol.description === 'async_id_symbol');
+    contexts = promiseMark !== undefined && contextReader(binding) === binding.asyncContext;
+  }
+  return contexts;
+}
+
+// `out`: the callbacks as the engine gets them. `shared.view` is set once the
+// server is there (serve).
+function sharedTrampoline(binding, read, out, report, shared) {
+  const { _sharedNext: next, _sharedSent: sent, _sharedTake: take, _sharedPath: pathOf } = binding;
+  const setContext = binding._setAsyncContext;
+  const { onRequest, onRequestBatch, _onWsMessages: messages } = out;
+  const batches = typeof onRequestBatch === 'function'; // (anything else is none, to the binding too)
+  const message = typeof read.onWsMessage === 'function' ? onGlobal(read.onWsMessage) : null;
+  const { AsyncResource } = require('async_hooks');
+  return function dispatchShared(kind) {
+    const { info, paths } = shared.view;
+    const alone = initHooked(AsyncResource);
+    do {
+      const id = info[0];
+      if (kind === 1) {
+        const at = info[2];
+        if (batches) {
+          if (info[3] !== 0) pathOf(id); // a new one, and there is room for it
+          onRequestBatch(1);
+        } else {
+          onRequest(id, info[1], at === NO_PATH ? pathOf(id) : paths[at]);
+        }
+      } else {
+        const what = take();
+        if (kind === 3) {
+          messages(id, what);
+        } else if (what !== undefined) {
+          try {
+            message(id, what, typeof what !== 'string');
+          } catch (error) {
+            report(2, error);
+          }
+        }
+        sent();
+      }
+      if (alone) return false;
+      setContext(undefined);
+      runNextTicks();
+      setContext(undefined);
+      if (nowHooked(AsyncResource)) return false;
+      kind = next();
+    } while (kind !== 0);
+    return true;
+  };
+}
+
 // The callbacks object serve() hands to `binding`: each property read once,
 // in the order the binding reads them, the four above wrapped, and with
 // onWsMessage the two that go with it.
@@ -622,7 +755,7 @@ function readCallbacks(callbacks) {
     onWsClose: callbacks.onWsClose,
   };
 }
-function withTrampolines(binding, read) {
+function withTrampolines(binding, read, shared) {
   const report = binding._reportCaught;
   const batchDone = binding._batchDone;
   const out = { ...read };
@@ -632,6 +765,7 @@ function withTrampolines(binding, read) {
   if (typeof read.onWritable === 'function') out.onWritable = noticeTrampoline(read.onWritable, report);
   if (typeof read.onReadable === 'function') out.onReadable = noticeTrampoline(read.onReadable, report);
   if (typeof read.onWsMessage === 'function') Object.assign(out, messageTrampolines(read, report));
+  if (typeof out.onRequest === 'function' && canShare(binding)) out._onShared = sharedTrampoline(binding, read, out, report, shared);
   return out;
 }
 const canTrampoline = (binding) => typeof binding._reportCaught === 'function' && typeof binding._batchDone === 'function';
@@ -648,10 +782,11 @@ function serve(callbacks, options) {
   // is, and is refused there.)
   const wrap = DISPATCH_TRAMPOLINES && callbacks !== null && (typeof callbacks === 'object' || typeof callbacks === 'function');
   const read = wrap ? readCallbacks(callbacks) : null;
+  const shared = { view: undefined };
   const argsFor = (mod) => {
     // The third argument says "these are trampolines"; nothing else may.
     if (!wrap || !canTrampoline(mod)) return args.slice(0, 2);
-    return [withTrampolines(mod, read), args[1], true];
+    return [withTrampolines(mod, read, shared), args[1], true];
   };
   let serverId;
   try {
@@ -660,6 +795,7 @@ function serve(callbacks, options) {
     serverId = tls ? serveOnOpenSslInstead(error, this, argsFor, Boolean(options.http3)) : undefined;
     if (serverId === undefined) throw error;
   }
+  if (typeof loaded.module._sharedView === 'function') shared.view = loaded.module._sharedView(serverId);
   serversCreated++;
   if (tls && !tlsAgeChecked) {
     tlsAgeChecked = true;

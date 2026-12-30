@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <initializer_list>
 #include <map>
 #include <memory>
@@ -421,6 +422,8 @@ struct Harness {
   bool takes = true;
   std::map<uint32_t, std::string> taken;
   std::vector<void*> readable;
+  // What the host does while a request is with it, by the request's stream.
+  std::map<uint32_t, std::function<void()>> during;
 
   explicit Harness(Settings s = Settings()) : settings(s) {
     Host host;
@@ -441,6 +444,8 @@ struct Harness {
         h->heldStreams.push_back(&st);
       }
       if (h->pauseFrom != 0 && h->requests.size() >= h->pauseFrom) h->session->pause();
+      const auto what = h->during.find(st.id);
+      if (what != h->during.end()) what->second();
     };
     host.aborted = [](void* u, void* held) { static_cast<Harness*>(u)->aborted.push_back(held); };
     host.writable = [](void* u, void* held) {
@@ -876,6 +881,42 @@ static void sessionBasics() {
     CHECK(out[1].type == kData && out[1].flags == kFlagEndStream && out[1].payload == "hello");
     CHECK(h.session->held() == 0 && h.session->streamCount() == 0);
     CHECK(!has(out, kRstStream));  // the request was complete: nothing to cancel
+  }
+
+  // The host is called from inside feed(), and what it calls turns the event
+  // loop: more bytes of the peer come in meanwhile, a frame of them in two
+  // parts. They are what comes after the read that is being gone through.
+  {
+    Harness h;
+    h.open();
+    const auto ask = [](uint32_t id) {
+      return frame(kHeaders, kFlagEndHeaders | kFlagEndStream, id, head(get("/" + std::to_string(id))));
+    };
+    const std::string later = ask(7) + ask(9);
+    size_t kept = 0;
+    h.during[1] = [&] {
+      h.session->feed(later.data(), 5, 1000);
+      kept = h.session->inputHeld();
+    };
+    h.during[3] = [&] { h.session->feed(later.data() + 5, later.size() - 5, 1000); };
+    h.feed(ask(1) + ask(3) + ask(5));
+    CHECK(kept == 5 && h.session->inputHeld() == 0 && !h.session->feeding());
+    CHECK(h.requests.size() == 5);
+    for (size_t i = 0; i < h.requests.size(); i++) {
+      CHECK(h.requests[i].id == 2 * i + 1 && h.requests[i].path == "/" + std::to_string(2 * i + 1));
+    }
+    // ... and from inside one of those.
+    const std::string last = ask(15);
+    h.during[13] = [&] { h.session->feed(last.data(), last.size(), 1000); };
+    const std::string next = ask(13);
+    h.during[11] = [&] { h.session->feed(next.data(), next.size(), 1000); };
+    h.feed(ask(11));
+    CHECK(h.requests.size() == 8 && h.requests.back().path == "/15");
+    // What came behind the end of the session is not looked at.
+    const std::string bad = frame(kData, 0, 0, "no stream") + ask(19);
+    h.during[17] = [&] { h.session->feed(bad.data(), bad.size(), 1000); };
+    const std::vector<Frame> out = h.feed(ask(17));
+    CHECK(h.requests.size() == 9 && h.session->dead() && has(out, kGoaway) && h.session->inputHeld() == 0);
   }
 
   // A POST with a body in two DATA frames; :authority wins over the host

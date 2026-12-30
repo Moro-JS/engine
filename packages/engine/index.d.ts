@@ -266,8 +266,20 @@ export interface EngineProbeResult {
    *  `held`: writes that were held in them and sent together. `early`: times
    *  what was held was sent before its batch was done, because it had waited
    *  as long as it may. All three stay zero while turns are small, with
-   *  MORO_ENGINE_TURN_BATCH=0, and where reading the clock is slow. */
-  turns?: { cut: number; waiting: number; batches?: number; held?: number; early?: number };
+   *  MORO_ENGINE_TURN_BATCH=0, and where reading the clock is slow.
+   *  `shared` (engine >= 1.4.5): calls into JavaScript that served several
+   *  sockets of a turn; `sharedSockets`: how many they served. Zero before
+   *  Node.js 24, with MORO_ENGINE_SHARED=0, and once there is an async_hooks
+   *  init hook. */
+  turns?: {
+    cut: number;
+    waiting: number;
+    batches?: number;
+    held?: number;
+    early?: number;
+    shared?: number;
+    sharedSockets?: number;
+  };
   /** 1.3.0: connections handed between the servers of one address (the
    *  `handoff` option), for the calling thread. `servers`: its servers that
    *  are in a group with those of other threads now. `given`: connections

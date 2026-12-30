@@ -224,7 +224,10 @@ close(serverId: number, callback?: () => void): void;
                                  // (1.4.0, capabilities.closeCallback) is called when all of
                                  // it is gone and the ports are free: a moment later, or with
                                  // HTTP/3 when its clients have what they were answered (see
-                                 // "HTTP/3"). A second close() with a callback is told, too
+                                 // "HTTP/3"). A second close() with a callback is told, too.
+                                 // Never before a callback of this server that is still
+                                 // running has returned (1.4.5), even if that one turns the
+                                 // event loop itself: it cannot wait for its own server
 
 // ---- request data (lazy; single crossing each) ----
 // methodIdx indexes METHODS = ['GET','POST','PUT','DELETE','PATCH','HEAD','OPTIONS','OTHER']
@@ -391,6 +394,9 @@ compress(body, encoding: 1 | 2): ArrayBuffer | undefined; // the bytes alone
 //                               // held in them and sent together, and the times those were sent
 //                               // before their batch was done (see "A busy turn is served in
 //                               // batches")
+//   + { shared, sharedSockets } - 1.4.5: calls into JavaScript that served several sockets of
+//                               // a turn, and how many they served (see "The sockets of a turn
+//                               // share a call into JavaScript")
 // handoff: { servers, given, taken } - 1.3.0: the calling thread's servers that share their
 //                               // address with servers on other threads, and the connections
 //                               // they have handed to those and been handed by them (see "Work
@@ -474,7 +480,12 @@ selectTls(library: 'boringssl' | 'openssl' | 'auto', ssl?: ServeOptions['ssl']):
   still be answered. The loader enters them through a small function of its
   own, so a stack taken inside a handler shows one loader frame
   (`dispatchRequest`, `dispatchBatch` or `dispatchNotice`) below the
-  handler's own. `onWsClose` has one as well (`dispatchClose`), and
+  handler's own, and a second (`dispatchShared`) where several sockets are
+  served in one call (1.4.5, see "The sockets of a turn share a call into
+  JavaScript"; that they are is not to be seen otherwise, but for the resource
+  object, which is then the same for them). A stack taken behind an `await`, or
+  in a `nextTick` callback, then has that one below it as well, and Node's
+  `runNextTicks`. `onWsClose` has one as well (`dispatchClose`), and
   `onWsMessage` where several messages came in one read
   (`dispatchMessages`, see "WebSocket"). `MORO_ENGINE_DISPATCH=scope` makes
   the engine call them directly instead (diagnostics).
@@ -1459,6 +1470,44 @@ reading the clock takes a quarter of a microsecond or more (a virtual machine
 whose clock source the C library cannot read by itself), since the clock is
 read once for every socket served. The libuv and io_uring transports send
 each response as it is given.
+
+## The sockets of a turn share a call into JavaScript
+
+(1.4.5, the epoll transport, Node.js 24 and later.) When several sockets have
+something for your callbacks in one turn of the loop, the engine goes into
+JavaScript once and calls them there one after another. Going in and coming
+back takes about as long as a short handler does: V8 and Node.js have a way in
+each, and Node.js makes an object for every call from outside, sets up its
+async context, and looks at what has been queued when it returns.
+
+For a callback everything is as if it had been called by itself:
+
+- The order is the same. A socket is read, its handler runs, what that has
+  queued with `process.nextTick()` and promises runs, and its response goes out
+  (or is held, as above). Only then is the next socket read. Node's own timers
+  do the same between two of theirs.
+- What a handler gives `AsyncLocalStorage.enterWith()` is not there for the
+  next one.
+- What a handler throws is reported as before, and the next one runs. What a
+  `nextTick` callback throws, and a rejection nobody handles, reach
+  `uncaughtException` and `unhandledRejection` ahead of the next handler.
+
+Requests over HTTP/1.1 without TLS that arrive whole and one at a time are
+handed over this way, and WebSocket messages of up to 4 KiB (those of one read
+together, as before). Everything else has a call of its own, as it had: TLS,
+HTTP/2 and HTTP/3, pipelined requests, uploads that take several reads until
+the last of them, `Expect: 100-continue`, upgrades, the end of a connection.
+
+One thing is shared: the object `async_hooks.executionAsyncResource()` returns.
+An `AsyncLocalStorage` keeps nothing on it from Node.js 24 on. A tool with an
+init hook of its own (`async_hooks.createHook({ init })`) might, so once there
+is one, every callback has a call of its own again, for as long as the server
+runs: the very next one, when the tool gets its hook inside a callback. (A
+debugger that follows asynchronous calls has such a hook.) So it is before
+Node.js 24 and with `--no-async-context-frame`.
+
+`probe().turns` counts it: `shared` calls, and the `sharedSockets` they have
+served. `MORO_ENGINE_SHARED=0` turns it off for the process.
 
 ## Adding a native export (maintainers)
 

@@ -179,6 +179,10 @@ bool WsSend(v8::Local<v8::Value>, uint32_t wsId, const v8::FastOneByteString& da
   return c->server->wsSend(c, b.data, b.size, isBinary);
 }
 
+// Shared calls (server.h, EpollLoop): it does not call JavaScript, and what it
+// serves in passing does not either.
+inline uint32_t SharedNext(v8::Local<v8::Value>) { return Server::nextShared(); }
+
 }  // namespace fastcall
 }  // namespace engine
 }  // namespace moro

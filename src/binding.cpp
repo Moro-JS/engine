@@ -98,7 +98,8 @@ struct JsServer {
   // Depth of cbOnWsRead: while > 0 the context and Node callback scope of
   // the read are open on its stack, and cbOnWsMessage/cbOnWsClose add only
   // a handle scope per frame. Counted because a read can be fed from inside
-  // a request dispatch, which has scopes of its own.
+  // a request dispatch, which has scopes of its own. (In a shared call the
+  // loader's loop hands the messages over: SharedTake and SharedSent count.)
   int wsReadDepth = 0;
   Global<Function> onAborted;
   Global<Function> onWritable;
@@ -110,6 +111,15 @@ struct JsServer {
   // one read"). Empty where every message is handed over by itself.
   Global<Function> onWsMessages;
   Global<Function> onWsClose;
+  // The loader's: the loop of a shared call (server.h, EpollLoop; and
+  // packages/engine/index.js, "shared calls"). Empty where calls are not
+  // shared.
+  Global<Function> onShared;
+  // What it is told by the engine: Server::setShareInfo. The storage is held
+  // here as well as by the loader's view of it.
+  static constexpr size_t kShareWords = 4;
+  Global<ArrayBuffer> shareInfo;
+  std::shared_ptr<BackingStore> shareInfoStore;
   // The read in progress, the innermost one; null outside of one.
   WsRead* wsRead = nullptr;
   Server* server;
@@ -166,6 +176,9 @@ struct JsServer {
   Global<ArrayBuffer> batchDesc;
   Global<ArrayBuffer> batchCtl;
   Global<Array> batchPaths;
+  // The same paths once more, for the loader's loop (shared calls): the
+  // application has the array above, and may do with it what it likes.
+  Global<Array> sharePaths;
   // The storage itself, held here as well: JS can take it away from the two
   // ArrayBuffers (ArrayBuffer.prototype.transfer, a transfer list), and the
   // pointers below must stay good for as long as the server writes through
@@ -280,7 +293,8 @@ static void cleanupJsServer(void* arg) {
   js->closedFlag = &closed;
   // If JS already called close(), that close's completion still runs
   // freeJsServer, which flips the flag; it is not waited for any longer than
-  // its handles need (`now`).
+  // its handles need (`now`), nor for a handler that ends the process.
+  srv->endCalls();
   srv->close(freeJsServer, js, /*now=*/true);
   while (!closed) uv_run(loop, UV_RUN_ONCE);
 }
@@ -308,6 +322,15 @@ static Local<String> str(Isolate* iso, std::string_view s) {
   // wrap to a small positive length (silent truncation). Guard before the
   // cast; degrade to an empty string, the same fallback as a NewFromUtf8 fail.
   if (s.size() > static_cast<size_t>(INT_MAX)) return String::Empty(iso);
+  // Short and plain ASCII, as a query string or a header's value nearly always
+  // is: the bytes are the string, and V8's decoder has nothing to do.
+  constexpr size_t kShort = 256;
+  if (s.size() <= kShort && text::isAscii(reinterpret_cast<const uint8_t*>(s.data()), s.size()) &&
+      String::NewFromOneByte(iso, reinterpret_cast<const uint8_t*>(s.data()), v8::NewStringType::kNormal,
+                             static_cast<int>(s.size()))
+          .ToLocal(&out)) {
+    return out;
+  }
   if (String::NewFromUtf8(iso, s.data(), v8::NewStringType::kNormal,
                           static_cast<int>(s.size()))
           .ToLocal(&out))
@@ -962,7 +985,7 @@ MORO_NOINLINE static void createBatchBuffers(JsServer* js, Isolate* iso) {
   js->ctl = static_cast<uint32_t*>(js->batchCtlStore->Data());
   std::memset(js->desc, 0, 3 * Server::kMaxStaged * sizeof(uint32_t));
   *js->ctl = 0;
-  if (js->server) js->server->setBatchControl(js->ctl);
+  if (js->server) js->server->setBatchControl(js->ctl, js->desc);
 }
 
 // Index of `path` in the JS path table (interning it on first sight, under
@@ -981,6 +1004,9 @@ static uint32_t pathIndexFor(JsServer* js, Isolate* iso, Local<Context> ctx, con
     if (js->pathCache.size() < JsServer::kPathCacheMaxEntries) js->pathCache.insert(path, Global<String>(iso, pathStr));
   }
   (void)js->batchPaths.Get(iso)->Set(ctx, idx, pathStr).FromMaybe(false);
+  if (!js->sharePaths.IsEmpty()) {
+    (void)js->sharePaths.Get(iso)->CreateDataProperty(ctx, idx, pathStr).FromMaybe(false);
+  }
   js->pathIndex.insert(path, idx);
   return idx;
 }
@@ -1278,6 +1304,132 @@ static void cbOnWsClose(void* user, Connection* c, int code) {
   reportCaught(iso, tc, "onWsClose");
 }
 
+// ---- Shared calls (server.h, EpollLoop) ----
+
+// Whether the next call into JavaScript can be one: not while the environment
+// is going away, nor from deep in a stack (dispatchesFromDeepStack).
+static bool cbMayShare(void* user) {
+  JsServer* js = static_cast<JsServer*>(user);
+  return !js->tearingDown && !dispatchesFromDeepStack(js);
+}
+
+// Whether JavaScript is on the stack: then the event loop is not where Node
+// turns it, but inside a callback that does so itself.
+static bool cbInsideJs(void* user) {
+  JsServer* js = static_cast<JsServer*>(user);
+  if (js->tearingDown) return true;
+  HandleScope scope(js->isolate);
+  return v8::StackTrace::CurrentStackTrace(js->isolate, 1)->GetFrameCount() != 0;
+}
+
+// Where the loader, or the application, finds a request's path: its index in
+// the path table when it is there. When it is not, JS has it put there
+// (SharedPath) - it takes a string of V8's, and this may run where none can be
+// made.
+static uint32_t cbSharePath(void* user, const std::string& path) {
+  static_assert(JsServer::kNoPathIdx == Server::kShareNoPath, "both say: not in the table");
+  JsServer* js = static_cast<JsServer*>(user);
+  const uint32_t* known = js->pathIndex.find(path);
+  const uint32_t idx = known != nullptr ? *known : JsServer::kNoPathIdx;
+  // Whether it can be put there. (An application with ids in its paths has
+  // more of them than the table takes: those are not asked about.)
+  static_cast<uint32_t*>(js->shareInfoStore->Data())[3] =
+      known == nullptr && path.size() <= JsServer::kPathCacheMaxLen && js->pathIndex.size() < JsServer::kPathCacheMaxEntries;
+  // An application that takes requests by the batch gets a batch of one, and
+  // reads it where every batch is described.
+  js->desc[0] = js->server->shareInfo()[0];
+  js->desc[1] = js->server->shareInfo()[1];
+  js->desc[2] = idx;
+  return idx;
+}
+
+// One call into JavaScript for what several sockets have brought: the
+// loader's loop does what `kind` says and asks for more (SharedNext). It says
+// false when no other call is to be shared.
+static void cbOnShared(void* user, uint32_t kind) {
+  JsServer* js = static_cast<JsServer*>(user);
+  Isolate* iso = js->isolate;
+  HandleScope scope(iso);
+  Local<Value> argv[1] = {Integer::NewFromUnsigned(iso, kind)};
+  // (_batchDone is for this server while its loop runs, as in a batch call.)
+  ThreadState& t = threadState();
+  JsServer* const outer = t.batchJs;
+  t.batchJs = js;
+  const int depth = js->wsReadDepth;
+  Local<Value> more;
+  if (node::MakeCallback(iso, callbackResource(js, iso), js->onShared.Get(iso), 1, argv, node::async_context{0, 0})
+          .ToLocal(&more) &&
+      more->IsFalse()) {
+    js->server->stopSharing();
+  }
+  js->wsReadDepth = depth;  // (JS may have been stopped inside a handler)
+  t.batchJs = outer;
+}
+
+// _sharedNext(): what is there to do now that what was given last is done?
+// (Server::kShare...)
+static void SharedNext(const FunctionCallbackInfo<Value>& args) {
+  args.GetReturnValue().Set(Server::nextShared());
+}
+// _sharedSent(): the handlers of the messages given last have returned.
+static inline void sharedSent() {
+  JsServer* js = threadState().batchJs;
+  if (js != nullptr) js->wsReadDepth--;
+  Server::sentShared();
+}
+static void SharedSent(const FunctionCallbackInfo<Value>&) { sharedSent(); }
+#if MORO_FAST_API_ENABLED
+static void FastSharedSent(Local<Value>) { sharedSent(); }
+#endif
+// _sharedTake(): the message that is there to be handed over, as the
+// application gets it; or the messages, in an array. Their handlers are called
+// next, and until they have returned (sharedSent) it is as inside a read: an
+// onWsClose that one of them brings about is part of their call, and finds the
+// async context it was brought about in.
+static void SharedTake(const FunctionCallbackInfo<Value>& args) {
+  Isolate* iso = args.GetIsolate();
+  if (JsServer* js = threadState().batchJs) js->wsReadDepth++;
+  uint32_t count = 0;
+  const Server::SharedPiece* p = Server::sharedPieces(count);
+  if (count == 1) {
+    args.GetReturnValue().Set(wsPayload(iso, p->data, p->len, p->isBinary));
+    return;
+  }
+  Local<Value> all[Server::kWsKeep];
+  uint32_t n = 0;
+  for (uint32_t i = 0; i < count; i++) {
+    all[n] = wsPayload(iso, p[i].data, p[i].len, p[i].isBinary);
+    if (!all[n].IsEmpty()) n++;  // (one V8 has no room for is dropped, as ever)
+  }
+  args.GetReturnValue().Set(v8::Array::New(iso, all, n));
+}
+// _sharedView(serverId) -> { info, paths }: where the loader's loop reads what
+// it is to do, and the paths of requests; nothing when the calls of that
+// server are not shared.
+static void SharedView(const FunctionCallbackInfo<Value>& args) {
+  Isolate* iso = args.GetIsolate();
+  Local<Context> ctx = iso->GetCurrentContext();
+  auto it = threadState().servers.find(args[0]->Uint32Value(ctx).FromMaybe(0));
+  if (it == threadState().servers.end() || it->second->shareInfo.IsEmpty()) return;
+  JsServer* js = it->second;
+  Local<Object> out = Object::New(iso);
+  (void)out->Set(ctx, str(iso, "info"), v8::Uint32Array::New(js->shareInfo.Get(iso), 0, JsServer::kShareWords))
+      .FromMaybe(false);
+  (void)out->Set(ctx, str(iso, "paths"), js->sharePaths.Get(iso)).FromMaybe(false);
+  args.GetReturnValue().Set(out);
+}
+// _sharedPath(reqId): the path of a request that was not in the path table,
+// and is from now on if there is room (pathIndexFor).
+static void SharedPath(const FunctionCallbackInfo<Value>& args) {
+  Isolate* iso = args.GetIsolate();
+  Local<Context> ctx = iso->GetCurrentContext();
+  Connection* c = Server::lookup(args[0]->Uint32Value(ctx).FromMaybe(0));
+  JsServer* js = threadState().batchJs;
+  if (c == nullptr || js == nullptr || c->server != js->server) return;
+  js->desc[2] = pathIndexFor(js, iso, ctx, c->rq->path);
+  args.GetReturnValue().Set(pathStringFor(js, iso, c->rq->path));
+}
+
 // _reportCaught(which, error): what a dispatch trampoline (the loader's) does
 // with an exception the application's callback threw - the line reportCaught
 // prints. `which`: 0 a request, abort or drain callback, 1 onRequestBatch,
@@ -1505,6 +1657,7 @@ static void Serve(const FunctionCallbackInfo<Value>& args) {
   grab("onWsMessage", js->onWsMessage);
   if (js->viaTrampoline) grab("_onWsMessages", js->onWsMessages);
   grab("onWsClose", js->onWsClose);
+  if (js->viaTrampoline) grab("_onShared", js->onShared);
 
   HttpLimits limits;
   if (args.Length() >= 2 && args[1]->IsObject()) {
@@ -1750,10 +1903,28 @@ static void Serve(const FunctionCallbackInfo<Value>& args) {
   scb.onWsBinaryOwned = cbOnWsBinaryOwned;
   scb.onWsClose = cbOnWsClose;
   scb.onWsRead = cbOnWsRead;
+  scb.insideJs = cbInsideJs;
+  // (Not where a notification is delivered from inside the call that brings
+  // it about: SharedNext makes such calls, and cannot call JavaScript.)
+  const bool sharing = g_batchEnabled && g_notifyDeferred && !js->onShared.IsEmpty();
+  if (sharing) {
+    scb.mayShare = cbMayShare;
+    scb.sharePath = cbSharePath;
+    scb.onShared = cbOnShared;
+  }
 
   js->server = new Server(loop, scb, limits);
   js->server->setDeferredNotify(g_notifyDeferred);
   js->server->setBatchDispatch(g_batchEnabled);
+  if (sharing) {
+    createBatchBuffers(js, iso);
+    js->sharePaths.Reset(iso, Array::New(iso, static_cast<int>(JsServer::kPathCacheMaxEntries)));
+    Local<ArrayBuffer> info = ArrayBuffer::New(iso, JsServer::kShareWords * sizeof(uint32_t));
+    js->shareInfo.Reset(iso, info);
+    js->shareInfoStore = info->GetBackingStore();
+    std::memset(js->shareInfoStore->Data(), 0, JsServer::kShareWords * sizeof(uint32_t));
+    js->server->setShareInfo(static_cast<uint32_t*>(js->shareInfoStore->Data()));
+  }
 #if defined(__linux__)
   if (js->server->transportKind() == TransportKind::Uring && !threadState().uringHookRegistered) {
     threadState().uringHookRegistered = true;
@@ -2886,6 +3057,7 @@ static void TrimMemory(const FunctionCallbackInfo<Value>& args) {
   if (state.freePacker != nullptr) state.freePacker(state.packer);
   state.packer = nullptr;
   state.freePacker = nullptr;
+  Server::dropSpareConnections();
 #if defined(__GLIBC__)
   malloc_trim(0);
 #endif
@@ -2920,8 +3092,8 @@ static void renewTransferredBatchBuffers(JsServer* js, Isolate* iso) {
     js->ctl = static_cast<uint32_t*>(store->Data());
     js->batchCtlStore = std::move(store);
     js->batchCtl.Reset(iso, c);
-    if (js->server) js->server->setBatchControl(js->ctl);
   }
+  if (js->server) js->server->setBatchControl(js->ctl, js->desc);
 }
 
 // getBatchBuffers(serverId) -> { descriptors: Uint32Array(3*16), control:
@@ -3197,7 +3369,8 @@ static void Probe(const FunctionCallbackInfo<Value>& args) {
     // The calling thread's loop: turns that ran out of their time slice with
     // sockets still to serve, and the sockets waiting for a later turn now.
     // Then the batches its turns were served in, the writes held in them, and
-    // the times those went before their batch was done.
+    // the times those went before their batch was done; and the calls into
+    // JavaScript that sockets have shared, with how many did.
     const Server::TurnStats ts = Server::turnStats();
     Local<Object> turns = Object::New(iso);
     auto setTurns = [&](const char* k, double v) {
@@ -3208,6 +3381,8 @@ static void Probe(const FunctionCallbackInfo<Value>& args) {
     setTurns("batches", static_cast<double>(ts.batches));
     setTurns("held", static_cast<double>(ts.held));
     setTurns("early", static_cast<double>(ts.early));
+    setTurns("shared", static_cast<double>(ts.shared));
+    setTurns("sharedSockets", static_cast<double>(ts.sharedSockets));
     set("turns", turns);
     // The calling thread's servers that are in a group with those of other
     // threads, and the connections they have given to and taken from them.
@@ -3265,10 +3440,13 @@ MORO_FASTDEF(WsSend)
 #undef MORO_FASTDEF
 #define MORO_FAST(Name) &kFast_##Name, &kFastC_##Name
 static const v8::CFunction kFast_BatchDone = v8::CFunction::Make(&FastBatchDone);
-#define MORO_FAST_BATCH_DONE &kFast_BatchDone, &kFast_BatchDone
+static const v8::CFunction kFast_SharedNext = v8::CFunction::Make(&fastcall::SharedNext);
+static const v8::CFunction kFast_SharedSent = v8::CFunction::Make(&FastSharedSent);
+// (Not counted: no function of the application's.)
+#define MORO_FAST_OWN(Name) &kFast_##Name, &kFast_##Name
 #else
 #define MORO_FAST(Name) nullptr, nullptr
-#define MORO_FAST_BATCH_DONE nullptr, nullptr
+#define MORO_FAST_OWN(Name) nullptr, nullptr
 #endif
 
 static const ExportDef kExports[] = {
@@ -3325,12 +3503,18 @@ static const ExportDef kExports[] = {
     {"trimMemory", TrimMemory, nullptr, nullptr},
     {"probe", Probe, nullptr, nullptr},
     // Loader-internal (leading underscore: not in NATIVE_API, not typed).
-    {"_batchDone", BatchDone, MORO_FAST_BATCH_DONE},
+    {"_batchDone", BatchDone, MORO_FAST_OWN(BatchDone)},
+    {"_sharedNext", SharedNext, MORO_FAST_OWN(SharedNext)},
+    {"_sharedSent", SharedSent, MORO_FAST_OWN(SharedSent)},
+    {"_sharedTake", SharedTake, nullptr, nullptr},
+    {"_sharedPath", SharedPath, nullptr, nullptr},
+    {"_sharedView", SharedView, nullptr, nullptr},
     {"_reportCaught", ReportCaught, nullptr, nullptr},
     {"_tlsAgeNoticeOnce", TlsAgeNoticeOnce, nullptr, nullptr},
     {"_tlsCheck", TlsCheck, nullptr, nullptr},
 };
 #undef MORO_FAST
+#undef MORO_FAST_OWN
 
 static void Initialize(Local<Object> exports, Local<Value> module,
                        Local<Context> context) {
@@ -3410,6 +3594,13 @@ static void Initialize(Local<Object> exports, Local<Value> module,
           .ToLocal(&held) &&
       held->IsFunction()) {
     (void)exports->Set(context, str(iso, "asyncContext"), held).FromMaybe(false);
+  }
+  // Its counterpart, for the loader (shared calls): one store.
+  if (context->GetExtrasBindingObject()
+          ->Get(context, str(iso, "setContinuationPreservedEmbedderData"))
+          .ToLocal(&held) &&
+      held->IsFunction()) {
+    (void)exports->Set(context, str(iso, "_setAsyncContext"), held).FromMaybe(false);
   }
 #endif
 

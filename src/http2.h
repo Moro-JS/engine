@@ -609,7 +609,7 @@ class Session {
   // CONTINUATION frames. Five loads when no stream is waiting.
   size_t memory() const {
     const auto heap = [](const std::string& b) { return b.capacity() >= sizeof(std::string) ? b.capacity() : 0; };
-    size_t n = reserved_ + heads_ + heap(in_) + heap(hbuf_);
+    size_t n = reserved_ + heads_ + heap(in_) + heap(late_) + heap(hbuf_);
     for (const uint32_t id : blocked_) {
       if (const Stream* st = find(id)) n += st->pending.capacity();
     }
@@ -628,15 +628,41 @@ class Session {
   // The request side of that: requests in flight (their heads, and the room
   // set aside for their bodies), and by content, input kept unread and a
   // header block still arriving.
-  size_t arriving() const { return reserved_ + heads_ + (in_.size() - inOff_) + hbuf_.size(); }
+  size_t arriving() const { return reserved_ + heads_ + inputHeld() + hbuf_.size(); }
   // ...and of the bodies, by content, what is for the peer to complete: a
   // message the host has been told of and has not taken is not in it.
   size_t unfinished() const { return buffered_; }
 
   // Bytes from the peer. `nowMs` is any monotonic clock; it paces the budget
   // for frames that cost the server work and the peer nothing.
+  //
+  // The host is called from in here, and what it calls may turn the event loop
+  // and bring more bytes of the same peer. They belong behind the frames that
+  // are being gone through, and wait until those are (late_).
   void feed(const char* data, size_t len, uint64_t nowMs) {
     if (dead_) return;
+    if (feeding_) [[unlikely]] {
+      late_.append(data, len);
+      moved_ = true;
+      return;
+    }
+    feeding_ = true;
+    take(data, len, nowMs);
+    if (!late_.empty()) [[unlikely]] takeLate(nowMs);
+    feeding_ = false;
+  }
+  bool feeding() const { return feeding_; }
+
+ private:
+  MORO_NOINLINE void takeLate(uint64_t nowMs) {
+    while (!late_.empty() && !dead_) {
+      std::string more;
+      more.swap(late_);
+      take(more.data(), more.size(), nowMs);
+    }
+    std::string().swap(late_);
+  }
+  MORO_ALWAYS_INLINE void take(const char* data, size_t len, uint64_t nowMs) {
     now_ = nowMs;
     if (len != 0) heardAt_ = nowMs;
     size_t off = 0;  // how much of `data` has been taken
@@ -668,6 +694,7 @@ class Session {
     if (in_.capacity() > 65536 && in_.empty()) in_.shrink_to_fit();
   }
 
+ public:
   // ---- the response side (called by the host) ----
 
   // The response head: `block` is a complete HPACK header block.
@@ -832,7 +859,7 @@ class Session {
     stop_ = dead_;
   }
   bool paused() const { return paused_; }
-  size_t inputHeld() const { return in_.size() - inOff_; }
+  size_t inputHeld() const { return in_.size() - inOff_ + late_.size(); }
   const Settings& settings() const { return local_; }
 
   // Calls of which one message has been arriving for longer than `budgetMs`,
@@ -2065,6 +2092,7 @@ class Session {
   std::string out_;
   std::string in_;  // a frame split across reads, or input kept while paused
   size_t inOff_ = 0;  // how much of in_ has been consumed
+  std::string late_;  // what came while feed() was on the stack
   size_t prefaceSeen_ = 0;
   // A DATA frame whose payload is being taken as it arrives (dataBegin):
   // the payload bytes still to come, the frame's length and END_STREAM
@@ -2095,6 +2123,7 @@ class Session {
   size_t reserved_ = 0;  // ...and the capacity set aside for them (roomFor)
   size_t heads_ = 0;     // the heads of requests whose bodies are still arriving, by storage
   bool moved_ = false;   // a figure of memory() changed since counted()
+  bool feeding_ = false; // feed() is on the stack
   uint64_t heldSent_ = 0;  // see heldSent()
 
   FlatMap<Stream*> streams_;

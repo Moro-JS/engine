@@ -40,7 +40,8 @@
 //                  CDN and a proxy
 //   websocket      text echo, binary frames at each length encoding, a
 //                  fragmented message, one publisher fanned out to 32
-//                  subscribers
+//                  subscribers; echoes on 48 connections at once, and on
+//                  new ones all the time
 //   ws-deflate     the echo and the fan-out with permessage-deflate
 //   compress       response bodies in gzip and Brotli: JSON of several shapes,
 //                  a page, a style sheet, 200 bytes to 60 KB
@@ -565,6 +566,16 @@ async function runGroup(group, scale) {
     const s = startServer({});
     phase('echo, binary, fragments, fan-out');
     await wsShapes(plainConnect(s.port), 1);
+    // Many at once, as a busy server has them: its turns serve several sockets
+    // each, in one call into JavaScript where calls are shared (Node.js 24).
+    phase('48 WebSockets at once, and new ones');
+    const many = (batch, expect, rounds) =>
+      Promise.all(Array.from({ length: 48 }, () => wsLoop(plainConnect(s.port), '/ws', batch, expect, rounds)));
+    const text = wsFrame(0x81, Buffer.from('ping-pong-payload'));
+    await many(text, 1, n(300));
+    await many(Buffer.concat(Array.from({ length: 16 }, () => text)), 16, n(60));
+    await many(wsFrame(0x81, jsonMessage(400, 3)), 1, n(80));
+    for (let i = n(12); i > 0; i--) await many(text, 1, 10);
     engine.close(s.sid);
   }
   async function trainWsDeflate() {

@@ -96,5 +96,18 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   const Outcome inPieces = parse(body, bodyLen, chunk, limits, takes);
   const Outcome inOne = parse(body, bodyLen, bodyLen, limits, false);
   if (!(inPieces == inOne)) std::abort();
+
+  // The look for whole messages: they are what consume() makes of the same
+  // bytes, or there are none and the bytes are as they were.
+  WsParser parser(limits);
+  std::vector<uint8_t> wire(body, body + bodyLen);
+  Outcome whole;
+  const uint32_t count = parser.wholeMessages(wire.data(), wire.size(), 4096, 64, [&](const char* d, size_t n, bool isBinary) {
+    whole.events.emplace_back(1, static_cast<char>(isBinary ? 1 : 0)).append(d, n);
+  });
+  if (count != 0 ? count != whole.events.size() || !(whole == inOne)
+                 : std::vector<uint8_t>(body, body + bodyLen) != wire) {
+    std::abort();
+  }
   return 0;
 }

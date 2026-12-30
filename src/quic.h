@@ -846,8 +846,15 @@ class Endpoint {
   // The reads of this turn are over: the application is given what they
   // brought, and each connection sends what there is to send.
   void onReadDone() {
-    // (By index: the application may do anything, a read of another
-    // connection's datagrams excepted.)
+    if (settling_ != nullptr) {
+      // A handler turns the event loop, called from settle() further down. The
+      // connections that were read from meanwhile have their turn when it has
+      // returned: in the loop below if it came from there, before the loop
+      // waits if not.
+      armPrepare();
+      return;
+    }
+    // (By index: the application may do anything, and more may come.)
     for (size_t i = 0; i < touched_.size(); i++) {
       Conn* c = touched_[i];
       c->touched = false;
@@ -895,7 +902,14 @@ class Endpoint {
   // waited for it.
   void push(Conn* c) {
     flush(c);
-    if (!c->over && c->session->mayGoOn()) return settle(c);
+    if (!c->over && c->session->mayGoOn()) {
+      if (settling_ == nullptr) return settle(c);
+      if (!c->touched) {  // (see onReadDone)
+        c->touched = true;
+        touched_.push_back(c);
+      }
+      armPrepare();
+    }
     sent(c);
   }
   void sent(Conn* c) {

@@ -324,8 +324,12 @@ test('a callback sees the same call through the loader trampolines as through th
         const b = frames(viaTrampoline);
         assert.strictEqual(b[0], a[0], `${tag}: the top frame changed`);
         // (With async hooks enabled Node enters every MakeCallback through a
-        // trampoline of its own, which adds a second frame below ours.)
-        const added = b.filter((f) => !a.includes(f));
+        // trampoline of its own, which adds a second frame below ours. So does
+        // a call that serves several sockets: its loop. A single connection has
+        // none, but for a test build that is told to share every call.)
+        const all = b.filter((f) => !a.includes(f));
+        const added = all.filter((f, i) => i === 0 || !/^(Object\.)?dispatchShared$/.test(f));
+        assert.ok(all.length - added.length <= 1, `${tag}: one loop: ${all}`);
         assert.deepStrictEqual(b.filter((f) => a.includes(f)), a, `${tag}: the handler's own frames differ`);
         assert.ok(added.length >= 1 && /^(Object\.)?dispatch(Request|Batch|Notice)$/.test(added[0]), `${tag}: the frame below the handler's is not the trampoline's: ${added}`);
         assert.deepStrictEqual(added.slice(1).filter((f) => !/^(Object\.)?callbackTrampoline$/.test(f)), [], `${tag}: unexpected frames: ${added}`);
